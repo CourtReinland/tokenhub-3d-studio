@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+.hy3d_studio.json
+.hy3d_jobs.json
+.hy3d_draft/
+*.glb
+*.fbx
+*.obj
+*.zip
