@@ -548,12 +548,13 @@ def run_submit_job(local_id, req_data):
         job_name = (req_data.get("job_name") or "character").strip()
         is_tripo = model.lower().startswith("tripo")
 
-        save_config({
-            "api_key": api_key,
-            "host": host,
-            "out_dir": out_dir,
-            "settings": _extract_settings_from_req(req_data),
-        })
+        if not req_data.get("_ephemeral"):
+            save_config({
+                "api_key": api_key,
+                "host": host,
+                "out_dir": out_dir,
+                "settings": _extract_settings_from_req(req_data),
+            })
 
         if not api_key:
             raise RuntimeError("Missing TokenHub API key.")
