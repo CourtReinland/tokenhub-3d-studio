@@ -1,57 +1,129 @@
-# TokenHub 3D Local Studio
+# TokenHub 3D Local Studio + CharPipe
 
-A zero-dependency Python 3 local web UI for generating and downloading 3D models via **Tencent Cloud TokenHub** (`hy-3d-3.6`, `hy-3d-3.1`, `hy-3d-3.0`, `hy-3d-express`, `tripo-3d-3.1`, `tripo-3d-p2`, `tripo-3d-p1`, plus live discovery of activated 3D models via `GET /v1/models`).
+Zero-dependency Python 3 local web UI for **Tencent Cloud TokenHub** 3D generation, plus a **game-character pipeline** that can check and repair its own output on your machine.
 
-## Features
+`python3 hy3d_studio.py` still starts the studio with **no pip installs**. Existing `~/.hy3d_studio.json`, `~/.hy3d_jobs.json`, `~/.hy3d_draft/`, and the `qa/` scripts keep working.
 
-- **Zero external dependencies** — runs on standard library Python 3 (`http.server` + `urllib`).
-- **1–4 view drop zones** — Front (required) + Back / Left / Right (optional), with automatic in-browser WebP-to-PNG conversion.
-- **Multi-host temp image upload fallback** — `pomf.lain.la` → `uguu.se` → `litterbox.catbox.moe` → `catbox.moe`, with `HEAD` verification that every link serves a real `image/*`.
-- **Persistent local draft cache** — dropped images and uploaded HTTPS links are cached in `~/.hy3d_draft/` across errors, reloads, and restarts, and auto-clear once a model downloads.
-- **Auto-cached model & settings** — your last model and settings persist in `~/.hy3d_studio.json` until changed or reset.
-- **Job history & one-click Resume / Re-download** — every TokenHub Task ID and model is saved in `~/.hy3d_jobs.json`, with a manual Task ID resume box so you never lose a paid run.
-- **In-app Restart Server button** — reloads `hy3d_studio.py` cleanly in place.
+## macOS setup (owner environment)
 
-## Quick Start
+- **Python:** system `python3` (this repo is written for 3.12+; the owner Mac is 3.15.3).
+- **Blender (optional, for FBX and EEVEE):** `/Applications/Blender.app` — not on `PATH`. CharPipe looks there, then `CHARPIPE_BLENDER`, then `blender` on PATH.
+- **ffmpeg (optional, for turntable/motion mp4):** Homebrew `ffmpeg` at `/opt/homebrew/bin/ffmpeg`, or `ffmpeg` on PATH / `CHARPIPE_FFMPEG`.
+- **TokenHub:** international host `https://tokenhub-intl.tencentcloudmaas.com`. Paste the key in the UI (saved `0600` in `~/.hy3d_studio.json`) or set `TOKENHUB_API_KEY`.
 
 ```bash
 python3 hy3d_studio.py
+# http://127.0.0.1:8765  — bound to localhost only
 ```
 
-This starts the local server at `http://127.0.0.1:8765` and opens it in your browser.
+Optional: `HY3D_PORT` (default `8765`).
 
-Optional environment variables:
-- `TOKENHUB_API_KEY` — pre-fills your TokenHub Bearer API key (otherwise paste it in the UI; saved locally to `~/.hy3d_studio.json` with `0600` permissions).
-- `HY3D_PORT` — change the local port (default `8765`).
+This Linux CI image has Python 3.12 and ffmpeg, **not** Blender 5.3. Self-check tests use a built-in software rasterizer. Blender 5.3 APIs that differ from 4.x are avoided in `charpipe/blender/inspect_repair.py` (EEVEE then EEVEE_NEXT).
 
-## Local Files
+## What v1 actually does
 
-- `~/.hy3d_studio.json` — API key, region host, save folder, and cached model settings (never commit this file).
-- `~/.hy3d_jobs.json` — recent job history and Task IDs.
-- `~/.hy3d_draft/` — temporary local draft images (auto-cleared on successful download).
-- `~/Downloads/hy3d-models/` — default output folder for downloaded `.glb` / `.zip` models.
+### 1. Local self-check & repair (zero credits)
 
-## Outboard Closed-Loop Rig & Motion QA (`qa/`)
+Works on an existing **GLB** with no API key. FBX/OBJ need Blender to import.
 
-The `qa/` module offloads 3D pose-reference generation, multi-frame motion video capture, and hard geometric invariant checking completely outside an agent's context window:
+Measures:
 
-- **`qa/tencent_pose_ref.py`** — Submits a target pose image to Tencent Cloud TokenHub (`hy-3d-express`, `hy-3d-3.6-flash`, `hy-3d-3.6`, or `tripo-3d-3.1`) without mutating your saved `~/.hy3d_studio.json` studio preferences, downloads the `.glb` or `.zip` (`.obj` + `.mtl` + textures), and renders a studio front-3/4 preview PNG + 3D bounds JSON in headless Blender.
-- **`qa/capture_motion_video.py`** — Zero-dependency headless Chrome DevTools Protocol (CDP) recorder (`2x` Retina) + `ffmpeg` encoder that steps `window.__AMELIE_QA__.setState()` deterministically across a full motion cycle and exports:
-  - `<preset>_full.mp4`
-  - `<preset>_wrists_hands_closeup.mp4`
-  - `<preset>_face_mouth_closeup.mp4`
-  - `<preset>_filmstrip_6frame.png` & `<preset>_wrists_6frame.png`
-  - `telemetry_frames.json` (per-frame 3D joint positions, bowl-rim palm distance, mouth morph weights, and noodle length)
-- **`qa/loop_verify.py`** — Runs the end-to-end closed-loop check (optional Tencent 3D pose-reference generation + headless video capture + hard geometric assertions on knee/table clearance, bowl-rim hand contact, mouth bite envelope, and noodle continuity + side-by-side render vs. the Tencent 3D pose reference), emitting `qa_report.json` and exiting `0` (PASS) or `1` (FAIL).
+- likeness vs optional reference PNGs (silhouette IoU)
+- shape: tube-like limbs (thickness / bone length), mesh topology
+- rigged ROM: elbow/knee 90°, shoulder raise, forearm twist — volume loss, edge stretch, limb AABB overlap, weight problems
+- optional comparison to a **local** known-good rig under the same poses
+- motion stand-in: ping-pong of those ROM poses (loop gap, foot slide, snapping)
 
-Example:
+Then applies **bounded local repairs** (normalize weights, re-bind candy-wrapper skips, inflate tubes, weld coincident verts) and **keeps a change only if the score improves and held-out views do not regress**.
+
+Each run writes `qa_report.json`, one diagnostic contact sheet, `repaired.glb`, and ffmpeg turntable/motion clips when ffmpeg is present.
+
+A check that could not run is **`not_run`**, never `PASS`.
 
 ```bash
-python3 qa/loop_verify.py \
-  --url http://127.0.0.1:53000/tube3d \
-  --outfit indoor --preset eat_ramen --ramen \
-  --duration 4.2 --fps 10 \
-  --out-dir ./qa_out \
-  --tencent-pose-image /path/to/pose_reference.jpg \
-  --tencent-model hy-3d-express
+python3 charpipe_cli.py make-humanoid --out /tmp/broken.glb --broken
+python3 charpipe_cli.py selfcheck --model /tmp/broken.glb --out-dir ./qa_out
 ```
+
+### 2. TokenHub stages (paid — mocked in tests)
+
+`generate` (Tripo / Hunyuan) → `retopo` → `rig_check` → `rig` → `animate`.
+
+- Documented model IDs and payloads (`charpipe/payloads.py`).
+- Chain by **previous result URL** (valid ~24h) or, for `tripo-3d-animation`, the **rig task id**.
+- Every stage is persisted under the project `stages/` folder. A crash + re-run **polls** the saved task id and will not submit again.
+- **Automatic paid retries are off.** Submit is never retried (a HTTP 5xx may already have created a billed job). `--credit-cap` blocks a new submit that would exceed it. The UI shows **estimated** spend only.
+
+Anonymous public hosting of **your models** is **not** done unless you pass a URL you already control. View images still use the existing temp image hosts (same as before) because TokenHub needs HTTPS inputs.
+
+### 3. Character project + 2.5D
+
+`~/.hy3d_projects/<name>/` holds sources, turnaround, puppet, outputs, QA.
+
+- Ingest pose PNG packs with `manifest.json` (closed/half/open/blink).
+- Modest built-in image→layered 2.5D (painted mouth/blink). **Not** Live2D Cubism rigging.
+- Side-by-side likeness paths via `project show` and the studio **Character project** tab.
+- Known-good reference rig: local path only, never uploaded.
+
+### 4. API mismatch fixes (verified against public docs)
+
+- `hy-3d-express` no longer sends `generate_type`, `face_count`, or `multi_view_images`. Geometry is `enable_geometry`.
+- Face-count clamp: 3.6 `[1000, 2e6]`; 3.1/3.0 `[3000, 1.5e6]`.
+- `hy-3d-3.0` labeled China-mainland-docs-only; `tripo-3d-p2` labeled “confirm via GET /v1/models”.
+- Tripo 3.1 **quad** face_limit max is **150,000** (not 25k). `smart_low_poly` uses 500–20k tris / 500–10k quads.
+- Tripo `inputs` stays `[{front,back,left,right}]`. The old “unwrap and submit again” fallback is **gone** (that was a second paid job).
+- `export_orientation` is not sent when a model may be rigged later.
+
+## Agent CLI
+
+```bash
+python3 charpipe_cli.py -h
+python3 -m charpipe selfcheck --model ./hero.glb --out-dir ./qa_out
+```
+
+Skills in this repo:
+
+- `skills/charpipe-selfcheck/SKILL.md`
+- `skills/charpipe-pipeline/SKILL.md`
+- `skills/charpipe-project/SKILL.md`
+
+Optional vision reviewer: `CHARPIPE_REVIEWER=/path/to/cmd` (args: sheet.png out_dir). API keys are stripped from that environment.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Includes a mocked generate→retopo→rig→animate chain (no network) and a **real** local check/repair on a procedural rigged humanoid with tube limbs and bad weights.
+
+## Local files (never commit)
+
+- `~/.hy3d_studio.json` — API key, host, settings
+- `~/.hy3d_jobs.json` — job history / task IDs
+- `~/.hy3d_draft/` — draft view images
+- `~/.hy3d_projects/` — character projects
+- `~/Downloads/hy3d-models/` — default TokenHub downloads
+
+## Security
+
+The HTTP server binds `127.0.0.1`. Requests with a non-localhost `Host` are rejected (DNS rebinding). Cross-origin POSTs are rejected. The API key is never placed on a Blender/ffmpeg command line.
+
+## Outboard `qa/` (unchanged)
+
+`qa/loop_verify.py`, `qa/capture_motion_video.py`, and `qa/tencent_pose_ref.py` still drive `/tube3d` motion capture. Pose-reference submits now go through the corrected Express payload builder (`_ephemeral` still avoids clobbering studio settings).
+
+## Roadmap (deferred)
+
+- Automatic Live2D Cubism rigging
+- Paid auto-retry of submits
+- Uploading local GLBs to anonymous public hosts
+- Full garment / hair-card studio (Angelo-class); optional hook if Angelo is installed separately (GPL-3.0 — not vendored)
+- Baking Mixamo clips from the web
+- Vision-LLM reviewer (hook only today)
+- Native FBX parser without Blender
+- EEVEE diagnostic renders (software raster is the default without Blender)
+
+## License
+
+This public repository has **no LICENSE file**. Do not vendor GPL-3.0 Angelo (or unlicensed third-party) source. Ideas from public posts were reimplemented independently.
