@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .bones import BODY_REGIONS, LIMB_ROLES, map_bones
-from .glb import bind_world_matrices, node_world_matrices, signed_volume, skin_positions
+from .glb import bind_world_matrices, node_world_matrices, posed_positions, signed_volume, skin_positions
 from .mesh_parts import deform_mesh, detect_length_unit
 from .math3d import closest_on_segment, rotation_axis_angle, transform_point, vec_len, vec_sub
 from .pngutil import iou_masks, read_png, resize_nearest, silhouette_mask
@@ -22,32 +22,88 @@ def not_run(name, reason):
     return _check(name, "not_run", reason=reason, pass_=None)
 
 
+def _weld_remap(positions, eps=1e-5):
+    """Map UV-seam duplicate verts (same position, different index) onto one id."""
+    key_of = {}
+    remap = []
+    for p in positions:
+        key = (round(p[0] / eps), round(p[1] / eps), round(p[2] / eps))
+        if key not in key_of:
+            key_of[key] = len(key_of)
+        remap.append(key_of[key])
+    return remap, len(key_of)
+
+
+def _prim_slices(mesh):
+    prims = list(getattr(mesh, "primitives", None) or [])
+    if prims:
+        return prims
+    return [{
+        "vert_start": 0,
+        "vert_count": len(mesh.positions),
+        "tri_start": 0,
+        "tri_count": len(mesh.indices),
+    }]
+
+
 def mesh_defects(mesh) -> dict:
     nvert = len(mesh.positions)
     ntri = len(mesh.indices)
-    edge_count = defaultdict(int)
     degenerate = 0
-    for a, b, c in mesh.indices:
-        if len({a, b, c}) < 3:
-            degenerate += 1
-        for u, v in ((a, b), (b, c), (c, a)):
-            key = (u, v) if u < v else (v, u)
-            edge_count[key] += 1
-    nonmanifold = sum(1 for c in edge_count.values() if c != 2)
-    boundary = sum(1 for c in edge_count.values() if c == 1)
-    vol = signed_volume(mesh.positions, mesh.indices)
-    isolated = 0
+    raw_nonmanifold = 0
+    raw_boundary = 0
+    index_edges_not_two = 0
+    nonmanifold = 0
+    boundary = 0
+    uv_dups = 0
     used = set()
-    for a, b, c in mesh.indices:
-        used.update((a, b, c))
+    # Per primitive so abutting parts (torso vs arm boxes) are not welded into false T-junctions.
+    for p in _prim_slices(mesh):
+        vs = int(p.get("vert_start") or 0)
+        vc = int(p.get("vert_count") or 0) or nvert
+        ts = int(p.get("tri_start") or 0)
+        tc = int(p.get("tri_count") or 0) or ntri
+        pos = mesh.positions[vs : vs + vc]
+        tris = mesh.indices[ts : ts + tc]
+        local = []
+        for a, b, c in tris:
+            la, lb, lc = a - vs, b - vs, c - vs
+            used.update((a, b, c))
+            if not (0 <= la < vc and 0 <= lb < vc and 0 <= lc < vc):
+                continue
+            if len({la, lb, lc}) < 3:
+                degenerate += 1
+                continue
+            local.append((la, lb, lc))
+        raw_edges = defaultdict(int)
+        for a, b, c in local:
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                raw_edges[key] += 1
+        raw_nonmanifold += sum(1 for c in raw_edges.values() if c >= 3)
+        raw_boundary += sum(1 for c in raw_edges.values() if c == 1)
+        index_edges_not_two += sum(1 for c in raw_edges.values() if c != 2)
+        if not pos:
+            continue
+        remap, n_welded = _weld_remap(pos)
+        uv_dups += max(0, len(pos) - n_welded)
+        welded_edges = defaultdict(int)
+        for a, b, c in local:
+            aa, bb, cc = remap[a], remap[b], remap[c]
+            if len({aa, bb, cc}) < 3:
+                continue
+            for u, v in ((aa, bb), (bb, cc), (cc, aa)):
+                key = (u, v) if u < v else (v, u)
+                welded_edges[key] += 1
+        nonmanifold += sum(1 for c in welded_edges.values() if c >= 3)
+        boundary += sum(1 for c in welded_edges.values() if c == 1)
+    vol = signed_volume(mesh.positions, mesh.indices)
     isolated = nvert - len(used)
     defects = []
     if degenerate:
         defects.append(f"{degenerate} degenerate triangles")
     if nonmanifold:
-        defects.append(f"{nonmanifold} non-manifold edges")
-    if isolated:
-        defects.append(f"{isolated} unused vertices")
+        defects.append(f"{nonmanifold} non-manifold edges after spatial weld")
     ok = degenerate == 0 and nonmanifold == 0
     return _check(
         "mesh_topology",
@@ -57,10 +113,14 @@ def mesh_defects(mesh) -> dict:
         tris=ntri,
         degenerate=degenerate,
         nonmanifold_edges=nonmanifold,
+        nonmanifold_edges_raw=raw_nonmanifold,
+        index_edges_not_two=index_edges_not_two,
+        uv_seam_duplicates=uv_dups,
         boundary_edges=boundary,
         unused_verts=isolated,
         volume=round(vol, 6),
         defects=defects,
+        note="UV-seam duplicate vertices are welded by position per primitive; they are not non-manifold. Abutting parts are not fused.",
     )
 
 
@@ -140,13 +200,17 @@ def limb_thickness(mesh, bone_map=None) -> dict:
 def weight_quality(mesh) -> dict:
     mesh = deform_mesh(mesh)
     if not mesh.has_skin:
-        return not_run("skin_weights", "No skin/joints on this mesh.")
+        return not_run("skin_weights", "No vertex skin weights on this mesh (rigid parts or unskinned).")
     bad_sum = 0
     over_infl = 0
     weak_max = 0
     candy = 0
-    for js, ws in zip(mesh.joints, mesh.weights):
+    n_real = 0
+    for i, (js, ws) in enumerate(zip(mesh.joints, mesh.weights)):
+        if mesh.vertex_skinned and i < len(mesh.vertex_skinned) and not mesh.vertex_skinned[i]:
+            continue
         w = [float(x) for x in ws]
+        n_real += 1
         s = sum(w)
         if abs(s - 1.0) > 0.05:
             bad_sum += 1
@@ -158,13 +222,16 @@ def weight_quality(mesh) -> dict:
         # candy-wrapper heuristic: two distant influences, almost none on in-between
         if infl == 2 and 0.35 < min([x for x in w if x > 0.02]) < 0.65:
             candy += 1
-    n = max(1, len(mesh.weights))
+    if n_real < 4:
+        return not_run("skin_weights", "Primitives have no real joint weights.")
+    n = max(1, n_real)
     candy_frac = candy / n
     ok = (bad_sum / n) < 0.05 and candy_frac < 0.12
     return _check(
         "skin_weights",
         "PASS" if ok else "FAIL",
         pass_=ok,
+        n_weighted_verts=n_real,
         weight_sum_bad=bad_sum,
         over_4_influences=over_infl,
         weak_max_weight=weak_max,
@@ -196,6 +263,7 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
             "pass_": iou >= 0.55,
             "silhouette_iou": round(iou, 4),
             "held_out": held,
+            "kind": "silhouette_only",
         })
     ran = [r for r in results if r.get("status") in ("PASS", "FAIL")]
     if not ran:
@@ -212,6 +280,7 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
         loop_mean_iou=loop_iou,
         held_out_mean_iou=held_iou,
         views=results,
+        note="Silhouette IoU only. Untextured grey renders are not a textured likeness score.",
     )
 
 
@@ -293,7 +362,7 @@ def _region_losses(mesh, bone_map, poses) -> dict:
             if role in members:
                 groups[region].append(vi)
                 break
-    rest = skin_positions(mesh, None)
+    rest = posed_positions(mesh, None)
     out = {}
     for region, vis in groups.items():
         if len(vis) < 8:
@@ -303,7 +372,7 @@ def _region_losses(mesh, bone_map, poses) -> dict:
         for pose_name, ov in poses:
             if pose_name == "rest":
                 continue
-            posed = skin_positions(mesh, ov)
+            posed = posed_positions(mesh, ov)
             # AABB volume of the region as a cheap, topology-independent stand-in
             def _aabb_vol(pts):
                 if not pts:
@@ -321,9 +390,71 @@ def _region_losses(mesh, bone_map, poses) -> dict:
     return out
 
 
+def _joint_neighborhood_indices(mesh, node_i, min_w=0.2):
+    """Vertex indices influenced by a posed joint, or rigid verts under that node."""
+    tagged = []
+    if mesh.has_skin and mesh.skins:
+        joints = mesh.skins[0]["joints"]
+        subtree = set()
+        stack = [node_i]
+        while stack:
+            i = stack.pop()
+            if i in subtree:
+                continue
+            subtree.add(i)
+            stack.extend(mesh.nodes[i].get("children") or [])
+        jis = {joints.index(n) for n in subtree if n in joints}
+        if jis:
+            for vi, (js, ws) in enumerate(zip(mesh.joints, mesh.weights)):
+                if mesh.vertex_skinned and vi < len(mesh.vertex_skinned) and not mesh.vertex_skinned[vi]:
+                    continue
+                for k in range(4):
+                    if int(js[k]) in jis and float(ws[k]) >= min_w:
+                        tagged.append(vi)
+                        break
+            if tagged:
+                return tagged, "vertex_skin"
+    # Rigid: verts whose owning node is the posed joint or a descendant.
+    subtree = set()
+    stack = [node_i]
+    while stack:
+        i = stack.pop()
+        if i in subtree:
+            continue
+        subtree.add(i)
+        stack.extend(mesh.nodes[i].get("children") or [])
+    for vi, ni in enumerate(mesh.vert_node or []):
+        if ni in subtree:
+            tagged.append(vi)
+    if tagged:
+        return tagged, "rigid_node"
+    return [], "none"
+
+
+def _edge_ratios_near(rest, posed, indices, tagged):
+    if not tagged:
+        return []
+    flag = [False] * len(rest)
+    for i in tagged:
+        if 0 <= i < len(flag):
+            flag[i] = True
+    ratios = []
+    for a, b, c in indices:
+        for u, v in ((a, b), (b, c), (c, a)):
+            if not (flag[u] or flag[v]):
+                continue
+            r0 = vec_len(vec_sub(rest[v], rest[u])) or 1e-8
+            r1 = vec_len(vec_sub(posed[v], posed[u]))
+            if r1 <= 1e-12:
+                ratios.append(99.0)
+            else:
+                ratios.append(max(r1 / r0, r0 / r1))
+    return ratios
+
+
 def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
     body = deform_mesh(mesh)
-    if not body.has_skin:
+    if not body.has_skin and not body.nodes:
         return not_run("deformation_rom", "Model has no armature/skin; ROM skipped.")
     unit = detect_length_unit(body)
     poses = _pose_overrides_for_rom(body, bone_map)
@@ -331,6 +462,7 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         return not_run("deformation_rom", "Could not map elbow/knee/shoulder bones for ROM.")
 
     unskinned = []
+    pose_moved = []
     for name, ov in poses:
         if name == "rest" or not ov:
             continue
@@ -338,43 +470,53 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         if _skinned_vert_count(body, node_i) < 4:
             unskinned.append(name)
 
-    rest = skin_positions(body, None)
+    rest = posed_positions(body, None)
     rest_vol = signed_volume(rest, body.indices) or 1e-8
-    rest_edges = _edge_lengths(rest, body.indices)
     pose_rows = []
     worst_vol = 0.0
     worst_stretch = 0.0
+    stretch_measured = False
     snap = 0.0
     prev_pos = rest
+    ran_poses = []
     for name, ov in poses:
-        posed = skin_positions(body, ov)
+        posed = posed_positions(body, ov)
         vol = signed_volume(posed, body.indices)
         vol_loss = max(0.0, 1.0 - vol / rest_vol)
-        edges = _edge_lengths(posed, body.indices)
-        ratios = [edges[i] / (rest_edges[i] or 1e-8) for i in range(len(edges))]
-        stretch = _percentile(ratios, 95) if ratios else 1.0
-        if name != "rest":
+        stretch = None
+        nhood = 0
+        if name != "rest" and ov:
+            node_i = next(iter(ov.keys()))
+            tagged, how = _joint_neighborhood_indices(body, node_i)
+            nhood = len(tagged)
+            ratios = _edge_ratios_near(rest, posed, body.indices, tagged)
+            if ratios:
+                stretch = _percentile(ratios, 95)
+                stretch_measured = True
+                worst_stretch = max(worst_stretch, stretch)
             jumps = [vec_len(vec_sub(posed[i], prev_pos[i])) for i in range(0, len(posed), 8)]
-            snap = max(snap, max(jumps) if jumps else 0.0)
+            jmax = max(jumps) if jumps else 0.0
+            snap = max(snap, jmax)
+            if jmax > 1e-5:
+                pose_moved.append(name)
+                ran_poses.append(name)
         clip = _limb_aabb_overlap(body, posed, bone_map)
         pose_rows.append({
             "pose": name,
             "volume": round(vol, 6),
             "volume_loss": round(vol_loss, 4),
-            "p95_edge_stretch": round(stretch, 4),
+            "p95_edge_stretch": None if stretch is None else round(stretch, 4),
+            "neighborhood_verts": nhood,
             "limb_aabb_overlaps": clip,
         })
         worst_vol = max(worst_vol, vol_loss)
-        worst_stretch = max(worst_stretch, stretch)
         prev_pos = posed
 
     regions = _region_losses(body, bone_map, poses)
     ref_row = None
-    if reference_mesh is not None and reference_mesh.has_skin:
+    if reference_mesh is not None and (reference_mesh.has_skin or reference_mesh.skins):
         try:
-            ref_body = deform_mesh(reference_mesh)
-            ref_poses = _pose_overrides_for_rom(ref_body, None)
-            ref_regions = _region_losses(ref_body, None, ref_poses)
+            ref_regions = _cached_reference_regions(reference_mesh)
             compared = {}
             for region, cand in regions.items():
                 ref = ref_regions.get(region) or {}
@@ -388,24 +530,34 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
                 }
             ref_row = {
                 "mode": "per_region_not_bone_for_bone",
+                "cached": bool(ref_regions.get("_cached")),
                 "regions": compared,
                 "note": "Reference is a local yardstick only. FBX exports usually lose driven correctives.",
             }
         except Exception as e:
             ref_row = {"status": "not_run", "reason": str(e)}
 
-    # Fail if volume collapses > 25%, p95 edges stretch > 2.5x, or a posed bone
-    # has almost no skinned verts (candy-wrapper / unbound limb).
-    ok = worst_vol < 0.25 and worst_stretch < 2.5 and not unskinned
+    if not pose_moved and not stretch_measured:
+        return not_run(
+            "deformation_rom",
+            "ROM poses did not move neighborhood vertices (unmapped bones or no skin/parenting).",
+        )
+    # Fail if volume collapses > 25%, p95 neighborhood edges stretch > 2.5x, or a
+    # posed bone has almost no skinned verts (candy-wrapper / unbound limb).
+    ok = worst_vol < 0.25 and (not stretch_measured or worst_stretch < 2.5)
+    if body.has_skin and unskinned:
+        ok = False
     return _check(
         "deformation_rom",
         "PASS" if ok else "FAIL",
         pass_=ok,
         rest_volume=round(rest_vol, 6),
         worst_volume_loss=round(worst_vol, 4),
-        worst_edge_stretch=round(worst_stretch, 4),
+        worst_edge_stretch=round(worst_stretch, 4) if stretch_measured else None,
+        stretch_scope="joint_neighborhood",
         max_vertex_jump=round(snap, 4),
-        unskinned_posed_bones=unskinned,
+        poses_moved=pose_moved,
+        unskinned_posed_bones=unskinned if body.has_skin else [],
         length_unit=unit,
         body_primitive=(body.extras or {}).get("deform_source_primitive"),
         regions=regions,
@@ -414,8 +566,45 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
     )
 
 
-def motion_loop_quality(frame_positions) -> dict:
+def _cached_reference_regions(reference_mesh) -> dict:
+    import json
+    import os
+
+    from .config import cache_dir
+
+    src = (reference_mesh.extras or {}).get("source_path")
+    path = None
+    if src and os.path.isfile(src):
+        st = os.stat(src)
+        key = f"{os.path.basename(src)}_{st.st_size}_{int(st.st_mtime)}"
+        path = os.path.join(cache_dir("ref_profiles"), f"{key}.json")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            data["_cached"] = True
+            return data
+    ref_body = deform_mesh(reference_mesh)
+    ref_poses = _pose_overrides_for_rom(ref_body, None)
+    ref_regions = _region_losses(ref_body, None, ref_poses)
+    if path:
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(ref_regions, f)
+        except OSError:
+            pass
+    return ref_regions
+
+
+def motion_loop_quality(frame_positions, *, required_poses=None, poses_ran=None, max_jump=None) -> dict:
     """frame_positions: list of list of xyz, one per frame. Last should nearly equal first (in-place loop)."""
+    required_poses = tuple(required_poses or ("l_elbow_90", "l_knee_90"))
+    ran = set(poses_ran or [])
+    if poses_ran is not None:
+        missing = [p for p in required_poses if p not in ran]
+        if missing:
+            return not_run("motion_loop", f"Required poses never ran: {', '.join(missing)}")
+    if max_jump is not None and max_jump < 1e-5:
+        return not_run("motion_loop", "ROM sequence did not move vertices.")
     if not frame_positions or len(frame_positions) < 4:
         return not_run("motion_loop", "Need at least 4 animation frames (export or local ROM sequence).")
     first, last = frame_positions[0], frame_positions[-1]
@@ -501,6 +690,65 @@ def _aabb_overlap(pa, pb, pad=-0.01):
     return not (a[3] < b[0] + pad or b[3] < a[0] + pad or a[4] < b[1] + pad or b[4] < a[1] + pad or a[5] < b[2] + pad or b[5] < a[2] + pad)
 
 
+def skeleton_quality(mesh, bone_map=None) -> dict:
+    """Flag implausible rigs: tiny bones vs height, or almost no skin coverage."""
+    if not mesh.nodes:
+        return not_run("skeleton_quality", "No nodes.")
+    if not mesh.has_skin:
+        return not_run(
+            "skeleton_quality",
+            "No vertex skin / armature skin; rigid node hierarchy only.",
+        )
+    unit = detect_length_unit(mesh)
+    height = float(unit.get("height") or 0.0) or 1.0
+    worlds = bind_world_matrices(mesh)
+    short = []
+    lengths = []
+    for i, n in enumerate(mesh.nodes):
+        kids = n.get("children") or []
+        if not kids:
+            continue
+        head = transform_point(worlds[i], (0, 0, 0))
+        tail = transform_point(worlds[kids[0]], (0, 0, 0))
+        length = vec_len(vec_sub(tail, head))
+        lengths.append(length)
+        if length < 0.008 * height:
+            short.append({"name": n.get("name") or f"node{i}", "length": round(length, 5)})
+    n_weighted = 0
+    if mesh.has_skin:
+        for i, ws in enumerate(mesh.weights):
+            if mesh.vertex_skinned and i < len(mesh.vertex_skinned) and not mesh.vertex_skinned[i]:
+                continue
+            if max(float(x) for x in ws) > 0.05:
+                n_weighted += 1
+    frac = n_weighted / max(1, len(mesh.positions))
+    names = [n.get("name") for n in mesh.nodes]
+    roles = bone_map or map_bones(names)
+    reasons = []
+    implausible = False
+    if mesh.has_skin and frac < 0.12:
+        implausible = True
+        reasons.append(f"low skin coverage ({frac:.1%} of verts)")
+    if len(short) >= 8:
+        implausible = True
+        reasons.append(f"{len(short)} bones shorter than 0.8% of height")
+    if mesh.has_skin and len(roles) < 4:
+        reasons.append(f"only {len(roles)} deform roles mapped")
+    status = "FAIL" if implausible else "PASS"
+    return _check(
+        "skeleton_quality",
+        status,
+        pass_=not implausible,
+        implausible=implausible,
+        reasons=reasons,
+        short_bones=short[:24],
+        n_short_bones=len(short),
+        skin_coverage=round(frac, 4),
+        mapped_roles=sorted(roles.keys()),
+        height=round(height, 4),
+    )
+
+
 def overall_score(checks: list) -> dict:
     ran = [c for c in checks if c.get("status") in ("PASS", "FAIL")]
     if not ran:
@@ -512,6 +760,7 @@ def overall_score(checks: list) -> dict:
         "deformation_rom": 1.4,
         "likeness": 1.0,
         "motion_loop": 0.8,
+        "skeleton_quality": 0.9,
     }
     num = den = 0.0
     for c in ran:
@@ -527,9 +776,20 @@ def overall_score(checks: list) -> dict:
                 val = max(0.0, min(1.0, (sum(min(r, 0.12) for r in ratios) / len(ratios)) / 0.12))
         if c["name"] == "deformation_rom":
             vl = c.get("worst_volume_loss") or 0
-            st = c.get("worst_edge_stretch") or 1
-            val = max(0.0, 1.0 - vl * 2.0) * max(0.0, min(1.0, 2.5 / max(st, 1.0)))
+            st = c.get("worst_edge_stretch")
+            stretch_term = 1.0 if st is None else max(0.0, min(1.0, 2.5 / max(st, 1.0)))
+            val = max(0.0, 1.0 - vl * 2.0) * stretch_term
+            if c.get("unskinned_posed_bones"):
+                val = min(val, 0.35)
         num += w * val
         den += w
     score = num / den if den else 0.0
-    return {"score": round(score, 4), "status": "PASS" if score >= 0.7 and all(c.get("pass_") for c in ran if c["name"] in ("tube_limbs", "deformation_rom")) else "FAIL", "n_ran": len(ran), "n_not_run": sum(1 for c in checks if c.get("status") == "not_run")}
+    fails = [c["name"] for c in ran if not c.get("pass_")]
+    status = "PASS" if score >= 0.7 and not fails else "FAIL"
+    return {
+        "score": round(score, 4),
+        "status": status,
+        "failed_checks": fails,
+        "n_ran": len(ran),
+        "n_not_run": sum(1 for c in checks if c.get("status") == "not_run"),
+    }

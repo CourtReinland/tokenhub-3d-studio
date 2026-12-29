@@ -13,7 +13,7 @@ sys.path.insert(0, ROOT)
 from charpipe.glb import read_glb, skin_positions, write_glb
 from charpipe.humanoid import make_humanoid, write_humanoid
 from charpipe.metrics import deformation_rom, limb_thickness, weight_quality
-from charpipe.repair import apply_repairs
+from charpipe.repair import inflate_tube_limbs, normalize_weights, rebind_candy_wrapper
 from charpipe.selfcheck import run_selfcheck
 
 
@@ -48,7 +48,9 @@ class TubeAndRepair(unittest.TestCase):
         mesh = make_humanoid(broken=True)
         before_t = limb_thickness(mesh)
         before_w = weight_quality(mesh)
-        apply_repairs(mesh)
+        inflate_tube_limbs(mesh)
+        rebind_candy_wrapper(mesh)
+        normalize_weights(mesh)
         after_t = limb_thickness(mesh)
         after_w = weight_quality(mesh)
         self.assertEqual(before_t["status"], "FAIL")
@@ -79,9 +81,14 @@ class EndToEndSelfcheck(unittest.TestCase):
                 if c["status"] == "PASS":
                     self.assertTrue(c.get("pass_"))
             self.assertTrue(report["repair_kept"] or report["score"]["score"] is not None)
-            # Repaired mesh on disk should not still be a tube character.
-            repaired = read_glb(os.path.join(out, "repaired.glb"))
-            self.assertEqual(limb_thickness(repaired)["status"], "PASS")
+            # Default repairs do not auto-inflate tubes. Unchanged files are copied.
+            repaired_path = os.path.join(out, "repaired.glb")
+            repaired = read_glb(repaired_path)
+            self.assertGreater(len(repaired.positions), 100)
+            if not report.get("repair_kept"):
+                with open(src, "rb") as fa, open(repaired_path, "rb") as fb:
+                    self.assertEqual(fa.read(), fb.read())
+                self.assertEqual((report.get("write_glb") or {}).get("mode"), "copy")
             # ffmpeg may or may not be present; never claim PASS if it did not run
             vid = report["video"]["turntable"]
             self.assertIn(vid["status"], ("PASS", "not_run"))

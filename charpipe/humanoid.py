@@ -77,13 +77,25 @@ def _cylinder(a, b, radius, rings=6, segs=8):
     return pos, idx, length
 
 
-def _add(mesh: MeshData, pos, idx, joint_i, radius_hint=0.0):
+def _add(mesh: MeshData, pos, idx, joint_i, radius_hint=0.0, part_name=None):
     base = len(mesh.positions)
+    ts = len(mesh.indices)
     mesh.positions.extend(pos)
     mesh.indices.extend([(a + base, b + base, c + base) for a, b, c in idx])
     for _ in pos:
         mesh.joints.append((joint_i, 0, 0, 0))
         mesh.weights.append((1.0, 0.0, 0.0, 0.0))
+    if part_name:
+        mesh.primitives.append({
+            "name": part_name,
+            "kind": "body",
+            "vert_start": base,
+            "vert_count": len(pos),
+            "tri_start": ts,
+            "tri_count": len(idx),
+            "vertex_skinned": True,
+            "n_unique_joints": 1,
+        })
 
 
 def _set_weight(mesh, start, count, js, ws):
@@ -180,12 +192,12 @@ def make_humanoid(*, broken=False, tube_arms=True, bad_weights=True) -> MeshData
         (*_box(0.0, 1.63, 0.0, 0.10, 0.10, 0.10), 3),
         (*_box(0.0, 1.78, 0.0, 0.18, 0.22, 0.18), 4),
     ]:
-        _add(m, pos, idx, j)
+        _add(m, pos, idx, j, part_name=f"Body_{JOINT_ORDER[j]}")
 
     def limb(a, b, radius, bone_i, next_i=None, wrinkle=False):
         pos, idx, _ = _cylinder(a, b, radius)
         start = len(m.positions)
-        _add(m, pos, idx, bone_i)
+        _add(m, pos, idx, bone_i, part_name=f"Body_{JOINT_ORDER[bone_i]}")
         if wrinkle and next_i is not None:
             # Candy-wrapper: skip the forearm bone, 50/50 upperarm+hand.
             _set_weight(m, start, len(pos), (bone_i - 1 if bone_i else 0, next_i, 0, 0), (0.5, 0.5, 0.0, 0.0))

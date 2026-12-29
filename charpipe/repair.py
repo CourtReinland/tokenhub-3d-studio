@@ -163,15 +163,82 @@ def weld_close_vertices(mesh, eps=1e-5):
     return dropped
 
 
+def smooth_joint_weights(mesh, iterations=1, mix=0.35):
+    """Average mixed-influence weights with 1-ring neighbors. Leaves 1-bone verts alone."""
+    if not mesh.has_skin or not mesh.indices:
+        return 0
+    adj = [[] for _ in mesh.positions]
+    for a, b, c in mesh.indices:
+        adj[a].extend((b, c))
+        adj[b].extend((a, c))
+        adj[c].extend((a, b))
+    changed = 0
+    for _ in range(max(1, iterations)):
+        new_w = list(mesh.weights)
+        for vi, nbrs in enumerate(adj):
+            if not nbrs or vi >= len(mesh.weights):
+                continue
+            if mesh.vertex_skinned and vi < len(mesh.vertex_skinned) and not mesh.vertex_skinned[vi]:
+                continue
+            ws = [float(x) for x in mesh.weights[vi]]
+            if max(ws) > 0.92:
+                continue
+            js = mesh.joints[vi]
+            acc = [0.0, 0.0, 0.0, 0.0]
+            n = 0
+            for nb in nbrs:
+                if nb >= len(mesh.weights):
+                    continue
+                nws = mesh.weights[nb]
+                njs = mesh.joints[nb]
+                if njs != js:
+                    continue
+                for k in range(4):
+                    acc[k] += float(nws[k])
+                n += 1
+            if n < 2:
+                continue
+            blended = tuple((1.0 - mix) * ws[k] + mix * (acc[k] / n) for k in range(4))
+            s = sum(blended) or 1.0
+            blended = tuple(x / s for x in blended)
+            if any(abs(blended[k] - ws[k]) > 1e-4 for k in range(4)):
+                new_w[vi] = blended
+                changed += 1
+        mesh.weights = new_w
+    return changed
+
+
+NOT_AUTO_REPAIRED = (
+    "Hole filling and retopology",
+    "Texture / UV / material reconstruction",
+    "Animation-track repair",
+    "Tube limbs (needs sculpt, or call inflate_tube_limbs explicitly)",
+    "Candy-wrapper rebind (opt-in rebind_candy_wrapper)",
+    "Bone renaming / re-parenting",
+)
+
+
 def apply_repairs(mesh, *, max_steps=4) -> dict:
-    """Run a short, bounded repair sequence. Caller decides whether to keep the result."""
+    """Conservative default: normalize + 1-ring weight smooth.
+
+    inflate_tube_limbs and rebind_candy_wrapper stay available for fixtures and
+    explicit callers. They are not applied automatically on real assets.
+    """
     log = []
-    log.append({"op": "normalize_weights", "changed": normalize_weights(mesh)})
-    log.append({"op": "rebind_candy_wrapper", "changed": rebind_candy_wrapper(mesh)})
-    log.append({"op": "normalize_weights", "changed": normalize_weights(mesh)})
-    log.append({"op": "inflate_tube_limbs", "changed": inflate_tube_limbs(mesh)})
-    # weld_close_vertices is available but not in the default loop: coinciding
-    # verts are rare on generated GLBs, and welding can scramble skinned edges.
-    mesh.normals = triangle_normals(mesh.positions, mesh.indices)
-    log.append({"op": "recompute_normals", "changed": len(mesh.normals)})
-    return {"steps": log, "n_ops": sum(1 for s in log if s.get("changed"))}
+    n0 = normalize_weights(mesh)
+    log.append({"op": "normalize_weights", "changed": n0})
+    n1 = smooth_joint_weights(mesh)
+    log.append({"op": "smooth_joint_weights", "changed": n1})
+    n2 = normalize_weights(mesh)
+    log.append({"op": "normalize_weights", "changed": n2})
+    mutated = bool(n0 or n1 or n2)
+    if mutated:
+        mesh.extras = dict(mesh.extras or {})
+        mesh.extras["mutated"] = True
+    log.append({"skipped": list(NOT_AUTO_REPAIRED)})
+    return {
+        "steps": log,
+        "n_ops": sum(1 for s in log if s.get("changed")),
+        "mutated": mutated,
+        "not_auto_repaired": list(NOT_AUTO_REPAIRED),
+    }

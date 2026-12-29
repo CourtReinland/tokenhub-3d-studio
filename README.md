@@ -54,17 +54,18 @@ Works on an existing **GLB** with no API key. FBX/OBJ need Blender to import.
 
 Measures:
 
-- likeness vs optional reference PNGs (silhouette IoU)
-- shape: tube-like limbs (thickness / bone length), mesh topology
-- rigged ROM on the **body mesh** (accessories excluded): elbow/knee 90°, shoulder raise, forearm twist — volume loss, **p95** edge stretch, limb AABB overlap, unskinned posed bones, weight problems
-- optional comparison to a **local** known-good rig **per body region** (torso/head/arms/legs), not bone-for-bone
-- motion stand-in: ping-pong of those ROM poses (loop gap, foot slide, snapping)
+- likeness vs optional reference PNGs (**silhouette IoU only** — untextured grey renders are not a textured likeness score)
+- shape: tube-like limbs, topology **after welding UV-seam duplicates**, skeleton plausibility
+- deformation across meshes actually skinned to the tested joints (not a leftover hat named `Mesh_13`); ROM p95 stretch is **joint-neighborhood**, not the whole mesh
+- optional comparison to a **local** known-good rig **per body region** (torso/head/arms/legs), not bone-for-bone. Reference profiles are cached under `~/.hy3d_qa/ref_profiles/`
+- motion_loop is `not_run` until animation tracks are sampled (ROM poses are scored under deformation_rom, not as a fake loop)
+- overall **FAIL** if any ran check FAILs (a high weighted score is not a pass)
 
-Then applies **bounded local repairs** (normalize weights, re-bind candy-wrapper skips, inflate tubes) and **keeps a change only if the score improves** and held-out likeness / topology do not regress.
+Then applies **conservative local repairs** (weight normalize + 1-ring smooth). Tube inflate and candy-wrapper rebind stay available but are **not** applied automatically — they were fixture-specific. A change is kept only if the score improves and held-out likeness / topology do not regress. If nothing changed, `repaired.glb` is a **byte copy** of the input (textures, UVs, materials, animations, node counts preserved). FBX/Blend imports write converted GLBs into the output/cache folder, not beside the source.
 
 Each run writes `qa_report.json`, one diagnostic contact sheet, `repaired.glb`, and ffmpeg turntable/motion clips when ffmpeg is present.
 
-A check that could not run is **`not_run`**, never `PASS`.
+A check that could not run is **`not_run`**, never `PASS`. TokenHub availability reads `TOKENHUB_API_KEY` or the key saved in `~/.hy3d_studio.json`.
 
 ```bash
 python3 charpipe_cli.py make-humanoid --out /tmp/broken.glb --broken

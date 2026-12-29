@@ -22,9 +22,14 @@ class _TokenHubStage(Tool):
     )
 
     def available(self) -> dict:
-        import os
-        key = os.environ.get("TOKENHUB_API_KEY") or ""
-        return {"available": bool(key), "reason": None if key else "TOKENHUB_API_KEY unset (UI config also works for CLI pipeline run)"}
+        from ..config import studio_api_key
+        key = studio_api_key()
+        if key:
+            return {"available": True, "reason": None, "key_source": "env_or_studio_config"}
+        return {
+            "available": False,
+            "reason": "No TokenHub key in TOKENHUB_API_KEY or ~/.hy3d_studio.json",
+        }
 
     def run(self, inputs, ctx):
         from .base import allow_remote

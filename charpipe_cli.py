@@ -136,16 +136,11 @@ def cmd_pipeline_run(args):
         raise SystemExit("--project is required")
     meta = load_project(args.project)
     project_dir = meta["path"]
-    cfg_key = os.environ.get("TOKENHUB_API_KEY") or ""
-    if not cfg_key:
-        try:
-            import hy3d_studio as studio
-            cfg_key = (studio.load_config().get("api_key") or "")
-        except Exception:
-            cfg_key = ""
+    from charpipe.config import studio_api_key, studio_host
+    cfg_key = studio_api_key()
     if not cfg_key:
         raise SystemExit("No API key. Set TOKENHUB_API_KEY or save it in the studio UI.")
-    host = args.host or os.environ.get("TOKENHUB_HOST") or "https://tokenhub-intl.tencentcloudmaas.com"
+    host = args.host or studio_host()
     client = TokenHubClient(host, cfg_key)
     req = json.loads(args.req_json) if args.req_json else {}
     if args.req_file:

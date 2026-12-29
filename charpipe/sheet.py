@@ -1,21 +1,20 @@
-"""One combined diagnostic contact sheet (inspiration: OpenCV-style self-check panels)."""
+"""Diagnostic contact sheet: only real views, real before/after, readable labels."""
 
 from __future__ import annotations
 
 from .pngutil import blit, label_bar, write_rgba
-from .raster import depth_heatmap, diff_heatmap, raster_mesh, save_rgba
+from .raster import diff_heatmap, raster_mesh
 
 
 PANEL = 256
 LABEL_H = 22
 GAP = 8
 COLS = 4
-ROWS = 3
 
 
-def _panel_canvas():
+def _panel_canvas(rows):
     w = COLS * PANEL + (COLS + 1) * GAP
-    h = ROWS * (PANEL + LABEL_H) + (ROWS + 1) * GAP
+    h = rows * (PANEL + LABEL_H) + (rows + 1) * GAP
     px = bytearray(bytes((22, 26, 34, 255)) * (w * h))
     return px, w, h
 
@@ -28,57 +27,136 @@ def _place(dst, dw, dh, rgba, col, row, title):
     blit(dst, dw, dh, rgba, PANEL, PANEL, x, y + LABEL_H)
 
 
-def build_sheet(mesh, posed_by_name, *, ref_rasters=None, before_rasters=None, out_path=None, size=PANEL):
-    """posed_by_name: {label: positions}. Always includes rest front/side/back + ROM + heatmaps."""
+def _score_panel(checks, size=PANEL):
+    """Simple status bars. Green PASS, red FAIL, grey not_run."""
+    px = bytearray(bytes((18, 22, 30, 255)) * (size * size))
+    rows = list(checks or [])[:10]
+    if not rows:
+        return bytes(px)
+    pad = 12
+    row_h = max(16, (size - 2 * pad) // max(1, len(rows)))
+    for i, c in enumerate(rows):
+        y0 = pad + i * row_h
+        st = c.get("status") or "not_run"
+        if st == "PASS":
+            col = (46, 160, 90, 255)
+        elif st == "FAIL":
+            col = (200, 60, 70, 255)
+        else:
+            col = (80, 86, 96, 255)
+        bar_w = size - 2 * pad
+        for y in range(y0, min(size - pad, y0 + row_h - 4)):
+            for x in range(pad, pad + bar_w):
+                di = (y * size + x) * 4
+                px[di : di + 4] = bytes(col)
+        name = (c.get("name") or "")[:18].replace("_", " ").upper()
+        bar = label_bar(bar_w, 11, title=f"{name} {st}", bg=(0, 0, 0, 0), text_color=(245, 245, 248, 255))
+        blit(px, size, size, bar, bar_w, 11, pad, y0 + 2)
+    return bytes(px)
+
+
+def _silhouette(mask, size):
+    hidden = bytearray(size * size * 4)
+    for i, m in enumerate(mask):
+        v = 255 if m else 0
+        hidden[i * 4 : i * 4 + 4] = bytes((v, v, v, 255))
+    return bytes(hidden)
+
+
+def _rast(positions, indices, view, size, mesh=None, shade=True):
+    uvs = getattr(mesh, "uvs", None) if mesh is not None else None
+    tex = None
+    if mesh is not None:
+        tex = (mesh.extras or {}).get("preview_texture")
+    return raster_mesh(
+        positions, indices, view=view, size=size, shade=shade,
+        uvs=uvs, texture=tex,
+    )
+
+
+def build_sheet(
+    mesh,
+    posed_by_name,
+    *,
+    ref_rasters=None,
+    before_rasters=None,
+    checks=None,
+    out_path=None,
+    size=PANEL,
+):
+    """posed_by_name: {label: positions}.
+
+    Panels that exist:
+      rest front / 3-4 / left / back (shaded, textured when a PNG is embedded)
+      elbow / knee / twist / silhouette
+      before / after / compare (only when a real before raster exists)
+      scores
+    """
     indices = mesh.indices
     rest = posed_by_name.get("rest") or posed_by_name.get("bind")
     if rest is None:
         rest = mesh.positions
 
     views = ("front", "three_quarter", "left", "back")
-    rest_r = {v: raster_mesh(rest, indices, view=v, size=size) for v in views}
+    rest_r = {v: _rast(rest, indices, v, size, mesh) for v in views}
 
-    elbow = posed_by_name.get("l_elbow_90")
-    twist = posed_by_name.get("l_forearm_twist")
-    elbow_r = raster_mesh(elbow, indices, view="front", size=size) if elbow else rest_r["front"]
-    twist_r = raster_mesh(twist, indices, view="front", size=size) if twist else rest_r["front"]
+    def pose_r(key, fallback_view="front"):
+        pos = posed_by_name.get(key)
+        if pos is None:
+            return None
+        return _rast(pos, indices, fallback_view, size, mesh)
 
-    grey = raster_mesh(rest, indices, view="front", size=size, shade=True)
-    depth = depth_heatmap(rest_r["front"]["depth"], rest_r["front"]["mask"], size)
+    elbow_r = pose_r("l_elbow_90")
+    knee_r = pose_r("l_knee_90")
+    twist_r = pose_r("l_forearm_twist")
 
-    # Gap/diff vs before (or vs a flat empty mask)
+    tex_kind = (mesh.extras or {}).get("texture_kind") or "none"
+    front_label = "FRONT TEX" if rest_r["front"].get("textured") else "FRONT SHADED"
+    tq_label = "3/4 SHADED"
+    if tex_kind == "present_but_not_png":
+        front_label = "FRONT SHADED NO PNG"
+
+    panels = [
+        (rest_r["front"]["rgba"], front_label),
+        (rest_r["three_quarter"]["rgba"], tq_label),
+        (rest_r["left"]["rgba"], "LEFT"),
+        (rest_r["back"]["rgba"], "BACK"),
+    ]
+    if elbow_r:
+        panels.append((elbow_r["rgba"], "ELBOW 90"))
+    if knee_r:
+        panels.append((knee_r["rgba"], "KNEE 90"))
+    if twist_r:
+        panels.append((twist_r["rgba"], "TWIST"))
+    panels.append((_silhouette(rest_r["front"]["mask"], size), "SILHOUETTE"))
+
+    before = after = compare = None
     if before_rasters and "front" in before_rasters:
-        gap = diff_heatmap(before_rasters["front"]["mask"], rest_r["front"]["mask"], size)
-    else:
-        gap = depth
+        before = before_rasters["front"]
+        after = rest_r["front"]
+        compare = diff_heatmap(before["mask"], after["mask"], size)
+        panels.append((before["rgba"], "BEFORE"))
+        panels.append((after["rgba"], "AFTER"))
+        panels.append((compare, "COMPARE"))
+    elif ref_rasters and "front" in ref_rasters:
+        compare = diff_heatmap(ref_rasters["front"]["mask"], rest_r["front"]["mask"], size)
+        panels.append((compare, "VS REF"))
 
-    hidden = bytearray(size * size * 4)
-    for i, m in enumerate(rest_r["front"]["mask"]):
-        v = 255 if m else 0
-        hidden[i * 4 : i * 4 + 4] = bytes((v, v, v, 255))
-    hidden = bytes(hidden)
+    if checks:
+        panels.append((_score_panel(checks, size), "SCORES"))
 
-    ref_cmp = rest_r["front"]["rgba"]
-    if ref_rasters and "front" in ref_rasters:
-        ref_cmp = diff_heatmap(ref_rasters["front"]["mask"], rest_r["front"]["mask"], size)
-
-    px, w, h = _panel_canvas()
-    _place(px, w, h, rest_r["front"]["rgba"], 0, 0, "FRONT")
-    _place(px, w, h, rest_r["three_quarter"]["rgba"], 1, 0, "THREE_QUARTER")
-    _place(px, w, h, rest_r["left"]["rgba"], 2, 0, "LEFT")
-    _place(px, w, h, rest_r["back"]["rgba"], 3, 0, "BACK")
-
-    _place(px, w, h, hidden, 0, 1, "HIDDEN")
-    _place(px, w, h, depth, 1, 1, "GAP")
-    _place(px, w, h, grey["rgba"], 2, 1, "GREY")
-    _place(px, w, h, ref_cmp, 3, 1, "COMPARE")
-
-    _place(px, w, h, elbow_r["rgba"], 0, 2, "ELBOW_90")
-    _place(px, w, h, twist_r["rgba"], 1, 2, "TWIST")
-    _place(px, w, h, gap, 2, 2, "BEFORE_AFTER")
-    # parts-style: side silhouette vs front silhouette stacked conceptually
-    _place(px, w, h, rest_r["left"]["rgba"], 3, 2, "PARTS_SIDE")
+    rows = (len(panels) + COLS - 1) // COLS
+    px, w, h = _panel_canvas(rows)
+    for i, (rgba, title) in enumerate(panels):
+        _place(px, w, h, rgba, i % COLS, i // COLS, title)
 
     if out_path:
         write_rgba(out_path, w, h, bytes(px))
-    return {"width": w, "height": h, "pixels": bytes(px), "rest_rasters": rest_r}
+    return {
+        "width": w,
+        "height": h,
+        "pixels": bytes(px),
+        "rest_rasters": rest_r,
+        "panels": [t for _r, t in panels],
+        "textured": bool(rest_r["front"].get("textured")),
+    }

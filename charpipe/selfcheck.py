@@ -12,24 +12,25 @@ import time
 
 from . import glb as glbmod
 from .bones import load_bone_map_file, map_bones
-from .glb import skin_positions, write_glb
+from .glb import posed_positions, skin_positions, write_glb
 from .mesh_parts import detect_length_unit
 from .metrics import (
     deformation_rom,
     likeness_vs_images,
     mesh_defects,
-    motion_loop_quality,
     overall_score,
     limb_thickness,
+    skeleton_quality,
     weight_quality,
 )
+from .repair import NOT_AUTO_REPAIRED
 from .paths import blender_bin, blender_note, ffmpeg_bin
 from .repair import apply_repairs
 from .sheet import build_sheet
 from .video import turntable_and_motion
 
 
-def _load_model(path) -> dict:
+def _load_model(path, cache_dir=None) -> dict:
     path = os.path.abspath(os.path.expanduser(path))
     ext = os.path.splitext(path)[1].lower()
     if ext == ".glb":
@@ -43,7 +44,11 @@ def _load_model(path) -> dict:
                 "Or convert to GLB first. Self-check of GLB works without Blender."
             )
         from .blender_backend import import_to_glb
-        glb_path = import_to_glb(path)
+        from .config import cache_dir as qa_cache
+        dest_dir = cache_dir or qa_cache("import")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, os.path.splitext(os.path.basename(path))[0] + ".charpipe.glb")
+        glb_path = import_to_glb(path, dest_path=dest)
         mesh = glbmod.read_glb(glb_path)
         return {"mesh": mesh, "path": path, "loader": "blender", "converted": glb_path}
     raise RuntimeError(f"Unsupported model type {ext}. Use GLB (or FBX with Blender).")
@@ -54,27 +59,48 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
     loop_views = None
     if ref_images:
         loop_views = [v for v in ref_images if v not in held_out]
+    rest = posed_positions(mesh, None)
     checks = [
         mesh_defects(mesh),
+        skeleton_quality(mesh, bone_map),
         limb_thickness(mesh, bone_map),
         weight_quality(mesh),
-        likeness_vs_images(mesh.positions if not mesh.has_skin else skin_positions(mesh, None), mesh.indices, ref_images or {}, loop_views=loop_views),
+        likeness_vs_images(rest, mesh.indices, ref_images or {}, loop_views=loop_views),
         deformation_rom(mesh, bone_map, reference_mesh),
     ]
-    # Local ROM frames as a stand-in motion clip when the file has no animation track.
+    from .metrics import _pose_overrides_for_rom, not_run
+    poses = _pose_overrides_for_rom(mesh, bone_map)
     frames = None
-    if mesh.has_skin:
-        from .metrics import _pose_overrides_for_rom
-        poses = _pose_overrides_for_rom(mesh, bone_map)
-        frames = [skin_positions(mesh, ov) for _, ov in poses]
-        # ping-pong so the last frame approaches the first (in-place loop continuity)
+    poses_ran = []
+    n_anim = int((mesh.extras or {}).get("animation_count") or 0)
+    if n_anim:
+        checks.append(not_run(
+            "motion_loop",
+            f"{n_anim} animation track(s) in the file are not sampled yet; ROM is scored under deformation_rom.",
+        ))
+    else:
+        checks.append(not_run(
+            "motion_loop",
+            "No animation tracks. ROM poses are scored under deformation_rom, not as a fake loop.",
+        ))
+    # Still build ROM frames for the diagnostic sheet / optional video.
+    if len(poses) > 1:
+        frames = [posed_positions(mesh, ov) for _, ov in poses]
+        rest_f = frames[0]
+        for name, pos in zip((n for n, _ in poses), frames):
+            if name == "rest":
+                continue
+            if pos and rest_f and len(pos) == len(rest_f):
+                jump = max(
+                    ((pos[i][0] - rest_f[i][0]) ** 2 + (pos[i][1] - rest_f[i][1]) ** 2 + (pos[i][2] - rest_f[i][2]) ** 2) ** 0.5
+                    for i in range(0, len(pos), 11)
+                )
+                if jump > 1e-5:
+                    poses_ran.append(name)
         if len(frames) > 1:
             frames = frames + list(reversed(frames[1:-1])) + [frames[0]]
-        checks.append(motion_loop_quality(frames))
-    else:
-        checks.append(motion_loop_quality(None))
     score = overall_score(checks)
-    return {"checks": checks, "score": score, "frames": frames}
+    return {"checks": checks, "score": score, "frames": frames, "poses_ran": poses_ran}
 
 
 def _check_dict(report):
@@ -116,7 +142,7 @@ def run_selfcheck(
     t0 = time.time()
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     os.makedirs(out_dir, exist_ok=True)
-    loaded = _load_model(model_path)
+    loaded = _load_model(model_path, cache_dir=os.path.join(out_dir, "cache"))
     mesh = loaded["mesh"]
     if bone_map_file:
         file_map = load_bone_map_file(bone_map_file)
@@ -130,20 +156,27 @@ def run_selfcheck(
         ref_mesh = ref_loaded["mesh"]
 
     history = []
-    current = mesh.clone()
+    current = mesh
     best = None
     accepted_repair = False
+    before_rasters = None
+    write_info = None
+
+    from .metrics import _pose_overrides_for_rom
+
+    def _posed_map(m, ev):
+        posed = {"rest": posed_positions(m, None)}
+        for name, ov in _pose_overrides_for_rom(m, bone_map):
+            posed[name] = posed_positions(m, ov)
+        return posed
 
     for it in range(max_repair_iters + 1):
         ev = evaluate(current, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
-        posed = {"rest": skin_positions(current, None) if current.has_skin else current.positions}
-        if ev["frames"]:
-            from .metrics import _pose_overrides_for_rom
-            poses = _pose_overrides_for_rom(current, bone_map)
-            for name, ov in poses:
-                posed[name] = skin_positions(current, ov)
+        posed = _posed_map(current, ev)
         sheet_path = os.path.join(out_dir, f"sheet_iter{it}.png")
-        sheet = build_sheet(current, posed, out_path=sheet_path)
+        sheet = build_sheet(current, posed, checks=ev["checks"], out_path=sheet_path)
+        if before_rasters is None:
+            before_rasters = sheet.get("rest_rasters")
         rec = {
             "iteration": it,
             "score": ev["score"],
@@ -153,12 +186,17 @@ def run_selfcheck(
         history.append(rec)
         score_val = ev["score"].get("score")
         if best is None or (score_val is not None and score_val > (best["score"]["score"] or -1)):
-            best = {"mesh": current.clone(), "eval": ev, "iteration": it, "score": ev["score"]}
+            best = {"mesh": current, "eval": ev, "iteration": it, "score": ev["score"]}
 
         if it >= max_repair_iters or not apply_repair:
             break
         candidate = current.clone()
         repair_log = apply_repairs(candidate)
+        if not repair_log.get("mutated"):
+            history[-1]["repair_applied"] = repair_log
+            history[-1]["repair_kept"] = False
+            history[-1]["repair_rejected_reason"] = "nothing changed"
+            break
         ev2 = evaluate(candidate, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
         improved = (ev2["score"].get("score") or -1) > (ev["score"].get("score") or -1) + 1e-4
         if improved and not held_out_regressed(ev, ev2):
@@ -175,21 +213,24 @@ def run_selfcheck(
             break
 
     final_mesh = best["mesh"]
-    final_eval = evaluate(final_mesh, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
-    posed = {"rest": skin_positions(final_mesh, None) if final_mesh.has_skin else final_mesh.positions}
+    final_eval = best["eval"] if best["iteration"] == (history[-1]["iteration"] if history else 0) and not accepted_repair else evaluate(final_mesh, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
+    posed = _posed_map(final_mesh, final_eval)
     frames = final_eval.get("frames") or [posed["rest"]]
-    from .metrics import _pose_overrides_for_rom
-    if final_mesh.has_skin:
-        for name, ov in _pose_overrides_for_rom(final_mesh, bone_map):
-            posed[name] = skin_positions(final_mesh, ov)
 
     sheet_path = os.path.join(out_dir, "diagnostic_sheet.png")
-    build_sheet(final_mesh, posed, out_path=sheet_path)
+    build_sheet(
+        final_mesh, posed,
+        before_rasters=before_rasters if accepted_repair else None,
+        checks=final_eval["checks"],
+        out_path=sheet_path,
+    )
     repaired_path = os.path.join(out_dir, "repaired.glb")
-    write_glb(repaired_path, final_mesh)
+    write_info = write_glb(repaired_path, final_mesh)
     orig_copy = os.path.join(out_dir, "input.glb")
+    src_glb = loaded.get("converted") or loaded["path"]
     try:
-        shutil.copy2(loaded.get("converted") or loaded["path"], orig_copy)
+        if os.path.abspath(src_glb) != os.path.abspath(orig_copy):
+            shutil.copy2(src_glb, orig_copy)
     except Exception:
         write_glb(orig_copy, mesh)
 
@@ -214,6 +255,8 @@ def run_selfcheck(
         "primitives": getattr(final_mesh, "primitives", None) or [],
         "fbx_note": "FBX exports usually lose driven correctives; compare deformation per body region, not bone-for-bone.",
         "repair_kept": accepted_repair,
+        "write_glb": write_info,
+        "not_auto_repaired": list(NOT_AUTO_REPAIRED),
         "iterations": history,
         "checks": final_eval["checks"],
         "artifacts": {
@@ -229,7 +272,13 @@ def run_selfcheck(
         "honesty": {
             "paid_api": False,
             "renderer": "software_raster",
-            "note": "EEVEE/Cycles renders are not_run unless CHARPIPE_BLENDER is used by the optional blender backend.",
+            "likeness": "silhouette_only",
+            "glb_write": (write_info or {}).get("mode"),
+            "note": (
+                "EEVEE/Cycles renders are not_run unless CHARPIPE_BLENDER is set. "
+                "Untextured silhouettes are not a textured likeness score. "
+                "Repaired GLB is a copy of the input unless a weight patch was applied."
+            ),
         },
     }
     report_path = os.path.join(out_dir, "qa_report.json")

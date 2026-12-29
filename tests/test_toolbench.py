@@ -85,6 +85,7 @@ class ReferenceRigLoader(unittest.TestCase):
         names = [
             "J_Bip_C_Hips", "J_Bip_L_UpperArm", "J_Bip_L_LowerArm",
             "CC_Base_R_Upperarm", "CC_Base_R_Forearm", "mixamorig:LeftUpLeg",
+            "leftUpperLeg", "leftLowerLeg", "rightUpperArm",
         ]
         roles = map_bones(names)
         self.assertIn("hips", roles)
@@ -92,6 +93,11 @@ class ReferenceRigLoader(unittest.TestCase):
         self.assertIn("forearm.L", roles)
         self.assertIn("upperarm.R", roles)
         self.assertIn("thigh.L", roles)
+        vrm_names = ["hips", "leftUpperLeg", "leftLowerLeg", "leftUpperArm", "leftLowerArm"]
+        vrm = map_bones(vrm_names)
+        self.assertEqual(vrm_names[vrm["thigh.L"]], "leftUpperLeg")
+        self.assertEqual(vrm_names[vrm["shin.L"]], "leftLowerLeg")
+        self.assertEqual(vrm_names[vrm["upperarm.L"]], "leftUpperArm")
 
 
 class DoctorAndRecipe(unittest.TestCase):

@@ -51,9 +51,15 @@ def _paeth(a, b, c):
 
 def read_png(path) -> dict:
     """Return {width, height, mode: 'L'|'RGB'|'RGBA', pixels: bytes}."""
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return read_png_bytes(data)
+
+
+def read_png_bytes(data: bytes) -> dict:
+    """Decode an 8-bit PNG from bytes. Same return shape as read_png."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise ValueError(f"Not a PNG: {path}")
+        raise ValueError("Not a PNG")
     pos = 8
     width = height = None
     bit_depth = color_type = None
@@ -268,6 +274,10 @@ _FONT = {
     ".": "0000000000000000010000000",
     "/": "0000100010001000100010000",
     ":": "0000000100000000010000000",
+    "%": "1000100010001000100010001",
+    "(": "0010001000100001000001000",
+    ")": "0100000100000010001000100",
+    "+": "0000000100011100010000000",
 }
 
 

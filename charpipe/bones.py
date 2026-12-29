@@ -30,22 +30,22 @@ ROLE_ALIASES = {
     "upperarm.L": (
         "leftarm", "leftupperarm", "upperarm.l", "upperarm_l", "arm_l",
         "mixamorig:leftarm", "mixamorigleftarm", "j_bip_l_upperarm", "shoulder.l",
-        "cc_base_l_upperarm", "tripo_leftarm",
+        "cc_base_l_upperarm", "tripo_leftarm", "vrm:leftupperarm",
     ),
     "upperarm.R": (
         "rightarm", "rightupperarm", "upperarm.r", "upperarm_r", "arm_r",
         "mixamorig:rightarm", "mixamorigrightarm", "j_bip_r_upperarm", "shoulder.r",
-        "cc_base_r_upperarm", "tripo_rightarm",
+        "cc_base_r_upperarm", "tripo_rightarm", "vrm:rightupperarm",
     ),
     "forearm.L": (
         "leftforearm", "leftlowerarm", "forearm.l", "lowerarm_l",
         "mixamorig:leftforearm", "mixamorigleftforearm", "j_bip_l_lowerarm",
-        "cc_base_l_forearm", "tripo_leftforearm",
+        "cc_base_l_forearm", "tripo_leftforearm", "vrm:leftlowerarm",
     ),
     "forearm.R": (
         "rightforearm", "rightlowerarm", "forearm.r", "lowerarm_r",
         "mixamorig:rightforearm", "mixamorigrightforearm", "j_bip_r_lowerarm",
-        "cc_base_r_forearm", "tripo_rightforearm",
+        "cc_base_r_forearm", "tripo_rightforearm", "vrm:rightlowerarm",
     ),
     "hand.L": (
         "lefthand", "hand.l", "hand_l", "wrist.l", "mixamorig:lefthand",
@@ -58,18 +58,22 @@ ROLE_ALIASES = {
     "thigh.L": (
         "leftupleg", "leftthigh", "thigh.l", "upleg_l", "mixamorig:leftupleg",
         "mixamorigleftupleg", "j_bip_l_upperleg", "cc_base_l_thigh", "tripo_leftupleg",
+        "leftupperleg", "upperleg.l", "upperleg_l", "vrm:leftupperleg",
     ),
     "thigh.R": (
         "rightupleg", "rightthigh", "thigh.r", "upleg_r", "mixamorig:rightupleg",
         "mixamorigrightupleg", "j_bip_r_upperleg", "cc_base_r_thigh", "tripo_rightupleg",
+        "rightupperleg", "upperleg.r", "upperleg_r", "vrm:rightupperleg",
     ),
     "shin.L": (
         "leftleg", "leftshin", "shin.l", "leg_l", "mixamorig:leftleg",
         "mixamorigleftleg", "j_bip_l_lowerleg", "cc_base_l_calf", "tripo_leftleg",
+        "leftlowerleg", "lowerleg.l", "lowerleg_l", "vrm:leftlowerleg",
     ),
     "shin.R": (
         "rightleg", "rightshin", "shin.r", "leg_r", "mixamorig:rightleg",
         "mixamorigrightleg", "j_bip_r_lowerleg", "cc_base_r_calf", "tripo_rightleg",
+        "rightlowerleg", "lowerleg.r", "lowerleg_r", "vrm:rightlowerleg",
     ),
     "foot.L": (
         "leftfoot", "foot.l", "foot_l", "mixamorig:leftfoot", "mixamorigleftfoot",

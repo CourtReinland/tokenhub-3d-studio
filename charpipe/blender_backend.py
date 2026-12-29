@@ -48,7 +48,12 @@ def run_blender(job: dict) -> dict:
 
 
 def import_to_glb(src_path, dest_path=None) -> str:
-    dest_path = dest_path or (os.path.splitext(src_path)[0] + ".charpipe.glb")
+    if not dest_path:
+        from .config import cache_dir
+        dest_path = os.path.join(
+            cache_dir("import"),
+            os.path.splitext(os.path.basename(src_path))[0] + ".charpipe.glb",
+        )
     res = run_blender({"op": "import_glb", "src": src_path, "dest": dest_path})
     if not res.get("ok"):
         raise RuntimeError(res.get("error") or res)

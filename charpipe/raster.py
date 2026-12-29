@@ -14,24 +14,19 @@ def bounds(positions):
 
 
 def project_setup(positions, view="front", size=256, margin=1.12):
+    import math
+
     mn, mx = bounds(positions)
     cx = (mn[0] + mx[0]) * 0.5
     cy = (mn[1] + mx[1]) * 0.5
     cz = (mn[2] + mx[2]) * 0.5
-    sx = max(1e-6, mx[0] - mn[0])
-    sy = max(1e-6, mx[1] - mn[1])
-    sz = max(1e-6, mx[2] - mn[2])
-    # Map view to (u, v, depth) from (x,y,z)
-    # front: +Z camera, u=x v=y d=z
-    # back:  -Z, u=-x v=y d=-z
-    # left:  +X (character's left = +X), u=-z v=y d=x
-    # right: -X, u=z v=y d=-x
-    # three_quarter: mix x and z
-    extent_u = max(sx, sz) * margin
-    extent_v = sy * margin
-    extent = max(extent_u, extent_v)
+    yaw = 0.0
+    if view in ("three_quarter", "3/4", "tq"):
+        # ~32° around Y so the torso front stays visible (not a side view).
+        yaw = math.radians(32.0)
+    cyaw, syaw = math.cos(yaw), math.sin(yaw)
 
-    def to_uvd(p):
+    def to_uvd_raw(p):
         x, y, z = p[0] - cx, p[1] - cy, p[2] - cz
         if view == "front":
             u, v, d = x, y, z
@@ -42,15 +37,31 @@ def project_setup(positions, view="front", size=256, margin=1.12):
         elif view == "right":
             u, v, d = z, y, -x
         elif view in ("three_quarter", "3/4", "tq"):
-            u, v, d = x * 0.72 + z * 0.72, y, z * 0.72 - x * 0.72
+            u = x * cyaw + z * syaw
+            v = y
+            d = -x * syaw + z * cyaw
         else:
             u, v, d = x, y, z
         return u, v, d
 
+    # Frame using the projected silhouette, not the unused world axis.
+    us, vs = [], []
+    for p in positions:
+        u, v, _d = to_uvd_raw(p)
+        us.append(u)
+        vs.append(v)
+    uc = (min(us) + max(us)) * 0.5
+    vc = (min(vs) + max(vs)) * 0.5
+    extent = max(max(us) - min(us), max(vs) - min(vs), 1e-6) * margin
+
+    def to_uvd(p):
+        u, v, d = to_uvd_raw(p)
+        return u - uc, v - vc, d
+
     return to_uvd, extent, (cx, cy, cz)
 
 
-def raster_mesh(positions, indices, *, view="front", size=256, shade=True):
+def raster_mesh(positions, indices, *, view="front", size=256, shade=True, uvs=None, texture=None, max_tris=120000):
     """Return dict of numpy-less buffers: rgba (bytes), mask, depth (floats)."""
     to_uvd, extent, _ = project_setup(positions, view, size)
     half = size * 0.5
@@ -71,7 +82,20 @@ def raster_mesh(positions, indices, *, view="front", size=256, shade=True):
     def edge(ax, ay, bx, by, px, py):
         return (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 
-    for ia, ib, ic in indices:
+    ntri = len(indices)
+    step = 1
+    if max_tris and ntri > max_tris:
+        step = max(1, ntri // max_tris)
+    tex_px = tex_w = tex_h = None
+    use_tex = bool(texture and uvs and len(uvs) >= len(positions))
+    if use_tex:
+        tex_px = texture.get("pixels")
+        tex_w = int(texture.get("width") or 0)
+        tex_h = int(texture.get("height") or 0)
+        if not tex_px or tex_w < 2 or tex_h < 2:
+            use_tex = False
+    for ti in range(0, ntri, step):
+        ia, ib, ic = indices[ti]
         ax, ay, ad = proj[ia]
         bx, by, bd = proj[ib]
         cx, cy, cd = proj[ic]
@@ -93,6 +117,11 @@ def raster_mesh(positions, indices, *, view="front", size=256, shade=True):
         lambert = max(0.18, min(1.0, 0.25 + 0.85 * abs(nz) / ln))
         shade_c = int(40 + 180 * lambert) if shade else 220
         col = (shade_c, shade_c + 4 if shade_c < 250 else shade_c, shade_c + 8 if shade_c < 247 else shade_c, 255)
+        ua = ub = uc = va = vb = vc = 0.0
+        if use_tex:
+            ua, va = uvs[ia][0], uvs[ia][1]
+            ub, vb = uvs[ib][0], uvs[ib][1]
+            uc, vc = uvs[ic][0], uvs[ic][1]
         for y in range(miny, maxy + 1):
             py = y + 0.5
             row = y * size
@@ -108,8 +137,27 @@ def raster_mesh(positions, indices, *, view="front", size=256, shade=True):
                 if d >= depth[i]:
                     depth[i] = d
                     mask[i] = 255
-                    rgba[i * 4 : i * 4 + 4] = bytes(col)
-    return {"size": size, "rgba": bytes(rgba), "mask": bytes(mask), "depth": depth, "view": view}
+                    if use_tex:
+                        uu = w0 * ua + w1 * ub + w2 * uc
+                        vv = w0 * va + w1 * vb + w2 * vc
+                        tx = int((uu % 1.0) * (tex_w - 1))
+                        ty = int((1.0 - (vv % 1.0)) * (tex_h - 1))
+                        si = (ty * tex_w + tx) * 4
+                        r = int(tex_px[si] * lambert)
+                        g = int(tex_px[si + 1] * lambert)
+                        b = int(tex_px[si + 2] * lambert)
+                        rgba[i * 4 : i * 4 + 4] = bytes((r, g, b, 255))
+                    else:
+                        rgba[i * 4 : i * 4 + 4] = bytes(col)
+    return {
+        "size": size,
+        "rgba": bytes(rgba),
+        "mask": bytes(mask),
+        "depth": depth,
+        "view": view,
+        "textured": bool(use_tex),
+        "tri_stride": step,
+    }
 
 
 def depth_heatmap(depth, mask, size):
