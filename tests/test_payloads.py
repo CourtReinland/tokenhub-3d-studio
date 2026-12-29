@@ -84,6 +84,25 @@ class TripoInputTests(unittest.TestCase):
         self.assertNotIn("export_orientation", p)
         self.assertEqual(p["face_limit"], 80000)
 
+    def test_official_field_names_on_generate(self):
+        p = build_generate_payload({
+            "model": "tripo-3d-3.1",
+            "views": {
+                "front": {"url": "https://e/f.png"},
+                "back": {"url": "https://e/b.png"},
+                "left": {"url": "https://e/l.png"},
+            },
+            "texture": True,
+            "pbr": True,
+            "texture_quality": "standard",
+            "face_limit": 80000,
+        })
+        self.assertEqual(p["face_limit"], 80000)
+        self.assertTrue(p["texture"])
+        self.assertTrue(p["pbr"])
+        self.assertEqual(p["texture_quality"], "standard")
+        self.assertEqual(p["inputs"][0]["left"], "https://e/l.png")
+
     def test_no_export_orientation_by_default(self):
         p = build_generate_payload({
             "model": "tripo-3d-3.1",
@@ -105,6 +124,18 @@ class PostprocessTests(unittest.TestCase):
             build_postprocess_payload("rig_check", {"input": "https://e/model.fbx"})
         p = build_postprocess_payload("rig_check", {"input": "https://e/model.glb"})
         self.assertEqual(p["model"], "tripo-3d-rigging-check")
+
+    def test_retopo_v3_bakes_and_smart_uv(self):
+        p = build_postprocess_payload("retopo", {
+            "model": "tripo-3d-retopology",
+            "input": "https://e/model.glb",
+            "model_version": "v3.0",
+            "smart_uv": True,
+        })
+        self.assertTrue(p["bake"])
+        self.assertTrue(p["smart_uv"])
+        self.assertEqual(p["model_version"], "v3.0")
+        self.assertNotIn("quad", p)
 
     def test_hosting_animation_vs_retopo(self):
         a = hosting_requirement("animate", has_task_id=True, has_result_url=False)

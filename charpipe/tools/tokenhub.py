@@ -39,16 +39,35 @@ class _TokenHubStage(Tool):
                 "status": "not_run",
                 "reason": "TokenHub is a paid remote API. Pass allow_tokenhub in the recipe context (CLI pipeline run already does).",
             }
-        from ..pipeline import run_stage
+        from ..pipeline import PipelineError, ensure_stage_handoff, run_stage, spent_credits
         client = ctx.get("client")
         project_dir = ctx.get("project_dir") or inputs.get("project_dir")
+        if not client:
+            from ..client import TokenHubClient
+            from ..config import studio_api_key, studio_host
+            key = studio_api_key()
+            if key:
+                client = TokenHubClient(studio_host(), key)
         if not client or not project_dir:
             return {"ok": False, "status": "not_run", "reason": "need TokenHub client and project_dir"}
+        req = dict(inputs.get("req") or {})
+        if inputs.get("model"):
+            req.setdefault("model", inputs.get("model"))
+        try:
+            req = ensure_stage_handoff(
+                project_dir, self.stage, req,
+                allow_public_upload=bool(ctx.get("allow_public_upload")),
+                local_url=inputs.get("file_url") or inputs.get("url") or "",
+            )
+        except PipelineError as e:
+            return {"ok": False, "status": "not_run", "reason": str(e)}
         rec = run_stage(
-            project_dir, self.stage, inputs.get("req") or {}, client,
+            project_dir, self.stage, req, client,
             credit_cap=int(ctx.get("credit_cap") or 0),
-            spent=int(ctx.get("spent_credits") or 0),
+            spent=spent_credits(project_dir),
             poll=not inputs.get("no_poll"),
+            downloader=ctx.get("downloader"),
+            sleep=float(ctx["sleep"]) if ctx.get("sleep") is not None else 5,
         )
         rec["ok"] = rec.get("status") in ("completed", "queued", "in_progress", "resuming")
         return rec

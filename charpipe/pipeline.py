@@ -13,11 +13,14 @@ import time
 from .client import TokenHubClient, credits_from_query, extract_result_urls
 from .payloads import (
     PIPELINE_STAGES,
+    USD_PER_CREDIT,
     build_generate_payload,
     build_postprocess_payload,
     estimate_credits,
     hosting_requirement,
     model_availability_note,
+    model_family,
+    usd_for_credits,
 )
 
 
@@ -64,14 +67,82 @@ def download_url(url, dest, opener=None):
     return dest
 
 
+def _result_model_url(rec) -> str:
+    for f in rec.get("files") or []:
+        u = (f.get("url") or "").strip()
+        if u and u.lower().split("?", 1)[0].endswith((".glb", ".gltf", ".fbx", ".obj", ".stl")):
+            return u
+    return ""
+
+
 def previous_result(project_dir, before_stage):
+    """Walk completed prior stages, skipping ones that cannot feed this stage.
+
+    rig_check stores {riggable, rig_type} with an empty URL, so `rig` must
+    skip it and reuse the retopo (or generate) model URL. `animate` needs the
+    completed *rig* task id, not a file URL.
+    """
     idx = PIPELINE_STAGES.index(before_stage) if before_stage in PIPELINE_STAGES else -1
-    for st in reversed(PIPELINE_STAGES[: max(idx, 0)]):
-        rec = load_stage(project_dir, st)
-        if rec.get("status") == "completed":
+    prior = PIPELINE_STAGES[: max(idx, 0)]
+    if before_stage == "animate":
+        rec = load_stage(project_dir, "rig")
+        if rec.get("status") == "completed" and rec.get("task_id"):
             return rec
-    # generate is the first stage
-    return load_stage(project_dir, "generate") if before_stage != "generate" else None
+        return None
+    for st in reversed(prior):
+        rec = load_stage(project_dir, st)
+        if rec.get("status") != "completed":
+            continue
+        if _result_model_url(rec):
+            return rec
+    return None
+
+
+def ensure_stage_handoff(project_dir, stage, req, *, allow_public_upload=False, local_url=None) -> dict:
+    """Fill input from the last usable prior result. Refuse a paid rig after a failed check."""
+    req = dict(req or {})
+    if stage == "rig":
+        check = load_stage(project_dir, "rig_check")
+        if check.get("status") == "completed" and check.get("riggable") is False:
+            raise PipelineError(
+                "rig_check reported the model is not riggable (riggable=false). "
+                "Refusing a paid tripo-3d-rigging submit."
+            )
+    if stage == "generate":
+        return req
+    prev = previous_result(project_dir, stage)
+    chained = chain_input(
+        stage, prev,
+        allow_public_upload=allow_public_upload,
+        local_url=local_url,
+    )
+    req.setdefault("input", chained["input"])
+    if chained.get("url"):
+        req.setdefault("url", chained["url"])
+    req["hosting"] = chained["hosting"]
+    if stage == "animate":
+        req["rig_task_id"] = chained["input"]
+    return req
+
+
+def spent_credits(project_dir) -> int:
+    """Sum live credits on completed stages (credits_consumed / result_credit_consumed)."""
+    total = 0
+    for st in PIPELINE_STAGES:
+        rec = load_stage(project_dir, st)
+        if rec.get("status") != "completed":
+            continue
+        c = rec.get("credits")
+        if c is None:
+            continue
+        try:
+            total += int(c)
+        except (TypeError, ValueError):
+            try:
+                total += int(float(c))
+            except (TypeError, ValueError):
+                pass
+    return total
 
 
 def chain_input(stage, prev, *, allow_public_upload=False, local_url=None) -> dict:
@@ -104,16 +175,47 @@ def chain_input(stage, prev, *, allow_public_upload=False, local_url=None) -> di
 
 
 def estimate_pipeline(plan: list) -> dict:
-    """plan: [{stage, model}, ...]."""
+    """plan: [{stage, model, req?}, ...]. Drops Hunyuan-rig + Tripo-animation pairing."""
     items = []
+    skipped = []
     total = 0
+    usd_total = 0.0
+    rig_model = next((s.get("model") or "" for s in plan if s.get("stage") == "rig"), "")
     for step in plan:
         model = step.get("model") or ""
-        est = estimate_credits(model)
+        stage = step.get("stage")
+        if stage == "animate" and model_family(model) == "tripo" and model_family(rig_model) == "hy3d":
+            skipped.append({
+                "stage": stage,
+                "model": model,
+                "reason": "Hunyuan rig task ids are not accepted by tripo-3d-animation. Omitted from estimate.",
+            })
+            continue
+        req = step.get("req") or {}
+        est = estimate_credits(model, req)
+        usd = usd_for_credits(model, est)
         note = model_availability_note(model)
-        items.append({"stage": step.get("stage"), "model": model, "estimate": est, "note": note})
+        items.append({
+            "stage": stage,
+            "model": model,
+            "estimate": est,
+            "estimate_usd": usd,
+            "usd_per_credit": USD_PER_CREDIT.get(model_family(model), 0.01),
+            "note": note,
+        })
         total += est
-    return {"items": items, "estimate_total": total, "disclaimer": "Estimates only. Live jobs report credits_consumed."}
+        usd_total += usd
+    return {
+        "items": items,
+        "skipped": skipped,
+        "estimate_total": total,
+        "estimate_usd": round(usd_total, 4),
+        "usd_per_credit": dict(USD_PER_CREDIT),
+        "disclaimer": (
+            "Estimates only, from https://www.tencentcloud.com/document/product/1300/78937. "
+            "Live jobs report credits_consumed (Tripo) or result_credit_consumed (Hunyuan)."
+        ),
+    }
 
 
 def run_stage(
@@ -130,7 +232,7 @@ def run_stage(
     downloader=None,
 ):
     rec = load_stage(project_dir, stage)
-    if rec.get("status") == "completed" and rec.get("files"):
+    if rec.get("status") == "completed" and rec.get("task_id"):
         rec["message"] = "Already completed — not submitting again (no extra credits)."
         return rec
     if rec.get("task_id") and rec.get("status") in ("queued", "in_progress", "submitting", "resuming"):
@@ -138,10 +240,16 @@ def run_stage(
         return poll_stage(project_dir, stage, client, rec, timeout=timeout, sleep=sleep, downloader=downloader)
 
     model = (req.get("model") or "").strip()
-    est = estimate_credits(model)
-    if credit_cap and spent + est > credit_cap:
+    est = estimate_credits(model, req)
+    live_spent = spent_credits(project_dir)
+    try:
+        spent_n = int(spent or 0)
+    except (TypeError, ValueError):
+        spent_n = 0
+    spent_n = max(spent_n, live_spent)
+    if credit_cap and spent_n + est > credit_cap:
         raise PipelineError(
-            f"Stage {stage} estimate {est} cr would exceed credit_cap {credit_cap} (spent {spent}). "
+            f"Stage {stage} estimate {est} cr would exceed credit_cap {credit_cap} (spent {spent_n}). "
             "Raise the cap or run stages one at a time."
         )
     note = model_availability_note(model)
@@ -243,10 +351,14 @@ def poll_stage(project_dir, stage, client, rec=None, *, timeout=1500, sleep=5, d
 
 
 def default_plan(generate_model="tripo-3d-3.1", retopo="tripo-3d-retopology", rig="tripo-3d-rigging"):
-    return [
+    plan = [
         {"stage": "generate", "model": generate_model},
         {"stage": "retopo", "model": retopo},
-        {"stage": "rig_check", "model": "tripo-3d-rigging-check"},
-        {"stage": "rig", "model": rig},
-        {"stage": "animate", "model": "tripo-3d-animation"},
     ]
+    if model_family(rig) == "tripo":
+        plan.append({"stage": "rig_check", "model": "tripo-3d-rigging-check"})
+    plan.append({"stage": "rig", "model": rig})
+    # Tripo animation input is a Tripo rig *task id*. Do not pair it with Hunyuan rig.
+    if model_family(rig) == "tripo":
+        plan.append({"stage": "animate", "model": "tripo-3d-animation"})
+    return plan

@@ -104,28 +104,79 @@ class TokenHubClient:
             return json.loads(resp.read().decode("utf-8"))
 
 
+def _result_blobs(value):
+    """TokenHub query `data` is a list of objects (Hy3D) or a single object (Tripo retopo)."""
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [x for x in value if isinstance(x, dict)]
+    return []
+
+
+def _url_ext(url: str) -> str:
+    path = (url or "").split("?", 1)[0]
+    if "." in path.rsplit("/", 1)[-1]:
+        return path.rsplit(".", 1)[-1].lower()
+    return "glb"
+
+
 def extract_result_urls(query_body: dict) -> list:
-    """Normalize Hy3D `data[]` and Tripo `output` into [{type, url, preview}]."""
+    """Normalize Hy3D `data[]` and Tripo `data`/`output` into [{type, url, preview}]."""
     items = []
-    for item in (query_body.get("data") or []):
-        if item.get("url"):
-            items.append({
-                "type": (item.get("type") or "bin").lower(),
-                "url": item["url"],
-                "preview": item.get("preview_image_url") or "",
-            })
+    seen_urls = set()
+
+    def add_url(url, typ=None, preview=""):
+        url = (url or "").strip()
+        if not url or url in seen_urls:
+            return
+        seen_urls.add(url)
+        items.append({
+            "type": (typ or _url_ext(url) or "bin").lower(),
+            "url": url,
+            "preview": preview or "",
+        })
+
+    def add_rig_check(blob):
+        if not isinstance(blob, dict) or blob.get("riggable") is None:
+            return
+        items.append({
+            "type": "rig_check",
+            "url": "",
+            "preview": "",
+            "riggable": blob.get("riggable"),
+            "rig_type": blob.get("rig_type"),
+        })
+
+    for item in _result_blobs(query_body.get("data")):
+        add_url(
+            item.get("url") or item.get("model_url") or "",
+            item.get("type"),
+            item.get("preview_image_url") or item.get("rendered_image_url") or "",
+        )
+        add_rig_check(item)
+
     out_obj = query_body.get("output") if isinstance(query_body.get("output"), dict) else {}
-    if out_obj.get("model_url"):
-        murl = out_obj["model_url"]
-        ext = murl.split("?", 1)[0].rsplit(".", 1)[-1].lower() if "." in murl.split("?", 1)[0] else "glb"
-        items.append({"type": ext, "url": murl, "preview": out_obj.get("rendered_image_url") or out_obj.get("generated_image_url") or ""})
-    if out_obj.get("riggable") is not None:
-        items.append({"type": "rig_check", "url": "", "preview": "", "riggable": out_obj.get("riggable"), "rig_type": out_obj.get("rig_type")})
+    add_url(
+        out_obj.get("model_url") or "",
+        None,
+        out_obj.get("rendered_image_url") or out_obj.get("generated_image_url") or "",
+    )
+    add_rig_check(out_obj)
     return items
 
 
 def credits_from_query(query_body: dict):
-    c = query_body.get("result_credit_consumed")
-    if c is None:
-        c = query_body.get("credits_consumed")
-    return c
+    """Live credit fields: Tripo `credits_consumed`, Hunyuan `result_credit_consumed`."""
+    if not isinstance(query_body, dict):
+        return None
+    blobs = [query_body]
+    out = query_body.get("output")
+    if isinstance(out, dict):
+        blobs.append(out)
+    for blob in blobs:
+        for key in ("result_credit_consumed", "credits_consumed"):
+            if blob.get(key) is not None:
+                return blob[key]
+    return None

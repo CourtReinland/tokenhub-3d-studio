@@ -52,27 +52,34 @@ FACE_COUNT_RANGE = {
     "hy-3d-3.0": (3000, 1_500_000),
 }
 
-# Typical credit *estimates* for UI/budget caps. Not a bill. Live jobs report credits_consumed.
+# USD per credit from TokenHub model pricing (product 1300 / 78937, 2026-12-28).
+USD_PER_CREDIT = {
+    "tripo": 0.01,
+    "hy3d": 0.02,
+}
+
+# Conservative *estimates* when options are unknown. Not a bill.
+# Live jobs report credits_consumed / result_credit_consumed.
 CREDIT_ESTIMATE = {
-    "hy-3d-express": 8,
-    "hy-3d-3.6": 40,
-    "hy-3d-3.1": 30,
-    "hy-3d-3.0": 30,
-    "tripo-3d-3.1": 40,
-    "tripo-3d-p2": 25,
-    "tripo-3d-p1": 15,
-    "hy-3d-retopology": 10,
-    "tripo-3d-retopology": 10,
-    "tripo-3d-rigging-check": 2,
-    "tripo-3d-rigging": 15,
-    "hy-3d-rigging": 15,
+    "hy-3d-express": 25,
+    "hy-3d-3.6": 100,
+    "hy-3d-3.1": 60,
+    "hy-3d-3.0": 60,
+    "tripo-3d-3.1": 30,
+    "tripo-3d-p2": 30,
+    "tripo-3d-p1": 50,
+    "hy-3d-retopology": 50,
+    "tripo-3d-retopology": 35,
+    "tripo-3d-rigging-check": 0,
+    "tripo-3d-rigging": 25,
+    "hy-3d-rigging": 10,
     "tripo-3d-animation": 10,
-    "hy-3d-component": 8,
-    "hy-3d-texture": 15,
-    "tripo-3d-texture": 15,
-    "hy-3d-uv": 5,
-    "hy-3d-format": 2,
-    "tripo-3d-format": 2,
+    "hy-3d-component": 30,
+    "hy-3d-texture": 30,
+    "tripo-3d-texture": 20,
+    "hy-3d-uv": 10,
+    "hy-3d-format": 5,
+    "tripo-3d-format": 10,
 }
 
 PIPELINE_STAGES = ("generate", "retopo", "rig_check", "rig", "animate")
@@ -305,15 +312,24 @@ def _tripo_generate(model, req, views, front, is_multiview) -> dict:
     return payload
 
 
+def _req_flag(req: dict, official, studio, default):
+    """Prefer official TokenHub field names; studio UI still uses tripo_* keys."""
+    if official in req and req[official] is not None:
+        return req[official]
+    if studio in req and req[studio] is not None:
+        return req[studio]
+    return default
+
+
 def _tripo_flags(payload: dict, model: str, req: dict) -> None:
-    t_tex = bool(req.get("tripo_texture", True))
-    t_pbr = bool(req.get("tripo_pbr", True))
-    t_quad = bool(req.get("tripo_quad", False))
-    t_tq = (req.get("tripo_tex_quality") or "standard").strip()
-    t_gq = (req.get("tripo_geo_quality") or "standard").strip()
-    t_align = (req.get("tripo_tex_align") or "original_image").strip()
-    t_low = bool(req.get("tripo_smart_low_poly", False))
-    t_delight = bool(req.get("tripo_delight", True))
+    t_tex = bool(_req_flag(req, "texture", "tripo_texture", True))
+    t_pbr = bool(_req_flag(req, "pbr", "tripo_pbr", True))
+    t_quad = bool(_req_flag(req, "quad", "tripo_quad", False))
+    t_tq = str(_req_flag(req, "texture_quality", "tripo_tex_quality", "standard") or "standard").strip()
+    t_gq = str(_req_flag(req, "geometry_quality", "tripo_geo_quality", "standard") or "standard").strip()
+    t_align = str(_req_flag(req, "texture_alignment", "tripo_tex_align", "original_image") or "original_image").strip()
+    t_low = bool(_req_flag(req, "smart_low_poly", "tripo_smart_low_poly", False))
+    t_delight = bool(_req_flag(req, "delight", "tripo_delight", True))
 
     payload["texture"] = t_tex
     payload["pbr"] = t_pbr
@@ -329,7 +345,7 @@ def _tripo_flags(payload: dict, model: str, req: dict) -> None:
             payload["smart_low_poly"] = True
     if model in ("tripo-3d-3.1", "tripo-3d-p2") and t_quad:
         payload["quad"] = True
-    fl = int(req.get("tripo_face_limit") or 0)
+    fl = int(_req_flag(req, "face_limit", "tripo_face_limit", 0) or 0)
     fl = tripo_face_limit(model, fl, quad=t_quad, smart_low_poly=t_low, geometry_quality=t_gq)
     if fl > 0:
         payload["face_limit"] = fl
@@ -395,8 +411,8 @@ def _retopo(model: str, req: dict) -> dict:
     if ver in ("v3.0", "v2.0"):
         if fl:
             payload["face_limit"] = clamp_int(fl, 500, 10_000 if payload.get("quad") else 20_000)
-        if req.get("bake") is not None:
-            payload["bake"] = bool(req.get("bake"))
+        # bake defaults true on the API; send it so textures are preserved on the GLB.
+        payload["bake"] = True if req.get("bake") is None else bool(req.get("bake"))
         if ver == "v3.0" and req.get("smart_uv", True):
             payload["smart_uv"] = True
     else:
@@ -530,5 +546,133 @@ def strip_unsupported_express(payload: dict) -> dict:
     return out
 
 
-def estimate_credits(model: str) -> int:
-    return int(CREDIT_ESTIMATE.get((model or "").strip(), 20))
+def usd_for_credits(model: str, credits) -> float:
+    fam = model_family(model)
+    rate = USD_PER_CREDIT.get(fam, 0.01)
+    try:
+        n = float(credits or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    return round(n * rate, 4)
+
+
+def _n_views(req: dict) -> int:
+    views = req.get("views") or {}
+    n = 0
+    for k in ("front", "back", "left", "right"):
+        slot = views.get(k) or {}
+        if slot.get("url") or slot.get("image_base64"):
+            n += 1
+    if req.get("inputs"):
+        return max(n, 2)
+    extras = req.get("multi_view_images") or []
+    if extras:
+        return max(n, 1 + len(extras))
+    return n
+
+
+def _has_image(req: dict) -> bool:
+    views = req.get("views") or {}
+    front = views.get("front") or {}
+    return bool(
+        req.get("input")
+        or req.get("url")
+        or req.get("image_url")
+        or front.get("url")
+        or front.get("image_base64")
+    )
+
+
+def _tripo_generate_credits(model: str, req: dict) -> int:
+    texture = _req_flag(req, "texture", "tripo_texture", True)
+    nv = _n_views(req)
+    has_img = _has_image(req)
+    p1 = model == "tripo-3d-p1"
+    if not req:
+        return 50 if p1 else 30
+    if nv >= 2 or has_img:
+        if p1:
+            base = 50 if texture else 40
+        else:
+            base = 30 if texture else 20
+    elif req.get("prompt"):
+        if p1:
+            base = 40 if texture else 30
+        else:
+            base = 20 if texture else 10
+    else:
+        base = 50 if p1 else 30
+    if p1:
+        return int(base)
+    tq = str(_req_flag(req, "texture_quality", "tripo_tex_quality", "standard") or "standard").lower()
+    if tq in ("detailed", "hd"):
+        base += 10
+    elif tq in ("extreme", "8k"):
+        base += 20
+    gq = str(_req_flag(req, "geometry_quality", "tripo_geo_quality", "standard") or "standard").lower()
+    if gq in ("detailed", "ultra"):
+        base += 20
+    if _req_flag(req, "quad", "tripo_quad", False):
+        base += 5
+    if _req_flag(req, "smart_low_poly", "tripo_smart_low_poly", False):
+        base += 10
+    if req.get("generate_parts"):
+        base += 20
+    return int(base)
+
+
+def estimate_credits(model: str, req: dict | None = None) -> int:
+    """Option-aware credit estimate from official TokenHub pricing (78937)."""
+    req = req or {}
+    m = (model or "").strip()
+    if m == "tripo-3d-rigging-check":
+        return 0
+    if m == "tripo-3d-rigging":
+        return 25
+    if m == "tripo-3d-animation":
+        anims = req.get("animations")
+        if anims:
+            return 10 * max(1, len(anims))
+        return 10
+    if m == "tripo-3d-retopology":
+        ver = (req.get("model_version") or "v3.0").strip()
+        if ver == "v1.0":
+            return 10
+        if ver == "v2.0":
+            return 30
+        return 40 if req.get("quad") else 35
+    if m == "hy-3d-retopology":
+        return 50
+    if m == "hy-3d-rigging":
+        return 10
+    if m == "hy-3d-express":
+        pbr = req.get("enable_pbr")
+        if pbr is False:
+            return 15
+        return 25
+    if m == "hy-3d-3.6":
+        nv = _n_views(req)
+        gtype = (req.get("generate_type") or "Normal").lower()
+        textured = gtype not in ("geometry",)
+        if not req:
+            return 100
+        if nv >= 2:
+            return 100 if textured else 40
+        return 70 if textured else 30
+    if m in ("hy-3d-3.1", "hy-3d-3.0"):
+        if not req:
+            return 60
+        gtype = (req.get("generate_type") or "Normal").lower()
+        base = {"normal": 20, "geometry": 15, "sketch": 25}.get(gtype, 20)
+        if _n_views(req) >= 2:
+            base += 10
+        if req.get("enable_pbr"):
+            base += 10
+        if req.get("face_count"):
+            base += 10
+        if req.get("result_format") or req.get("file_type"):
+            base += 5
+        return base
+    if m in ("tripo-3d-3.1", "tripo-3d-p1", "tripo-3d-p2"):
+        return _tripo_generate_credits(m, req)
+    return int(CREDIT_ESTIMATE.get(m, 20))

@@ -129,8 +129,8 @@ def cmd_pipeline_estimate(args):
 
 def cmd_pipeline_run(args):
     from charpipe.client import TokenHubClient
-    from charpipe.pipeline import chain_input, load_stage, previous_result, run_stage
-    from charpipe.projects import load_project
+    from charpipe.pipeline import ensure_stage_handoff, run_stage, spent_credits
+    from charpipe.projects import load_project, save_project
 
     if not args.project:
         raise SystemExit("--project is required")
@@ -145,33 +145,24 @@ def cmd_pipeline_run(args):
     req = json.loads(args.req_json) if args.req_json else {}
     if args.req_file:
         req.update(json.loads(open(args.req_file, encoding="utf-8").read()))
-    req.setdefault("model", args.model)
-    if args.stage != "generate":
-        prev = previous_result(project_dir, args.stage)
-        chained = chain_input(
-            args.stage, prev,
-            allow_public_upload=args.allow_public_upload,
-            local_url=args.file_url,
-        )
-        req.setdefault("input", chained["input"])
-        req.setdefault("url", chained.get("url") or chained["input"])
-        req["hosting"] = chained["hosting"]
-        if args.stage == "animate":
-            req["rig_task_id"] = chained["input"]
-            req["input"] = chained["input"]
-        print(json.dumps({"hosting": chained["hosting"]}, indent=2), file=sys.stderr)
+    if args.model:
+        req.setdefault("model", args.model)
+    req = ensure_stage_handoff(
+        project_dir, args.stage, req,
+        allow_public_upload=args.allow_public_upload,
+        local_url=args.file_url,
+    )
+    if req.get("hosting"):
+        print(json.dumps({"hosting": req["hosting"]}, indent=2), file=sys.stderr)
     rec = run_stage(
         project_dir, args.stage, req, client,
         credit_cap=args.credit_cap,
-        spent=int((meta.get("pipeline") or {}).get("spent_credits") or 0),
+        spent=spent_credits(project_dir),
         poll=not args.no_poll,
     )
-    cr = rec.get("credits")
-    if cr:
-        meta.setdefault("pipeline", {})
-        meta["pipeline"]["spent_credits"] = int(meta["pipeline"].get("spent_credits") or 0) + int(cr)
-        from charpipe.projects import save_project
-        save_project(meta)
+    meta.setdefault("pipeline", {})
+    meta["pipeline"]["spent_credits"] = spent_credits(project_dir)
+    save_project(meta)
     _print(rec)
     return 0 if rec.get("status") in ("completed", "queued", "in_progress", "resuming") else 1
 

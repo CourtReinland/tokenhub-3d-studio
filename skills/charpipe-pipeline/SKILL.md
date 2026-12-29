@@ -11,7 +11,9 @@ python3 charpipe_cli.py pipeline estimate \
   --rig-model tripo-3d-rigging
 ```
 
-Numbers are **estimates**, not a bill. Live `credits_consumed` is stored on the stage JSON.
+Numbers are **estimates** (credits + USD at $0.01/credit Tripo, $0.02/credit Hunyuan), not a bill. Live `credits_consumed` (Tripo) or `result_credit_consumed` (Hunyuan) is stored on the stage JSON and summed for `--credit-cap`.
+
+Default Tripo character chain: 3.1 multiview standard texture 30 + retopo v3.0 triangles 35 + rig check 0 + rig 25 + one animation 10 = **100 credits / $1.00**. Hunyuan rig is never paired with Tripo animation.
 
 ## Run one stage at a time
 
@@ -24,7 +26,7 @@ python3 charpipe_cli.py pipeline run \
   --req-json '{"views":{"front":{"url":"https://.../front.png"},"back":{"url":"https://.../back.png"}}}'
 ```
 
-Stages: `generate` → `retopo` → `rig_check` → `rig` → `animate`.
+Stages: `generate` → `retopo` → `rig_check` → `rig` → `animate`. `rig` reuses the retopo (or generate) model URL; `rig_check` has no URL. If the check returned `riggable=false`, rig is refused. `animate` takes the rig **task id**.
 
 If the process dies after submit, **re-run the same stage**. It polls the saved `task_id` in `stages/<stage>.json` and will not submit again.
 
