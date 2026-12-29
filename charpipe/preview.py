@@ -17,9 +17,23 @@ PREVIEW_HEIGHT = 640
 PREVIEW_MAX_FRAMES = 180  # 3 s at 60 fps; long clips stay bounded
 PREVIEW_PAD = 1.18
 CYCLIC_REL_EPS = 1e-4
-# Neutral grey close to the preferred one-off render (~sRGB 172,173,176).
-PREVIEW_BG = (0.675, 0.678, 0.690)
+# Linear world color. Standard view transform encodes ~sRGB 172,173,176.
+PREVIEW_BG = (0.407, 0.411, 0.419)
+# Camera-space Workbench studio: same key/fill from every angle (not world-locked).
+PREVIEW_STUDIO_WORLD_SPACE = False
+PREVIEW_STUDIO_INTENSITY = 2.0
+PREVIEW_STUDIO_EXPOSURE = 0.25
+PREVIEW_STUDIO_ROTATE_Z = 0.0
+PREVIEW_TURNTABLE_N = 36
+PREVIEW_TURNTABLE_FPS = 30.0
 METRIC_MAX_RENDERS = 36
+
+
+def turntable_angles(n=PREVIEW_TURNTABLE_N):
+    """Even yaw steps covering 360° without duplicating 0 at the end."""
+    n = max(8, int(n))
+    step = 360.0 / n
+    return [i * step for i in range(n)]
 
 
 def mean_vertex_dist(a, b) -> float:

@@ -239,8 +239,11 @@ def _setup_workbench(scene, mode="texture", size=256):
     sh.show_specular_highlight = False
     sh.show_cavity = False
     try:
-        sh.use_world_space_lighting = True
+        # Camera-space by default. World-locked studio light turns the far
+        # side of a turntable into a silhouette.
+        sh.use_world_space_lighting = False
         sh.studiolight_intensity = 1.0
+        sh.studiolight_rotate_z = 0.0
     except Exception:
         pass
     if mode == "silhouette":
@@ -253,25 +256,43 @@ def _setup_workbench(scene, mode="texture", size=256):
         sh.color_type = "SINGLE"
         sh.single_color = (0.72, 0.74, 0.78)
         sh.show_specular_highlight = True
+        try:
+            sh.use_world_space_lighting = False
+            sh.studiolight_intensity = 1.6
+        except Exception:
+            pass
     elif mode == "vertex":
         sh.light = "FLAT"
         sh.color_type = "VERTEX"
     elif mode == "pose":
         sh.light = "STUDIO"
         sh.show_specular_highlight = True
+        try:
+            sh.use_world_space_lighting = False
+            sh.studiolight_intensity = 1.6
+            sh.studiolight_rotate_z = 0.0
+        except Exception:
+            pass
         if _has_image_textures():
             sh.color_type = "TEXTURE"
         else:
             sh.color_type = "MATERIAL"
     elif mode == "preview":
-        from charpipe.preview import PREVIEW_BG
+        from charpipe.preview import (
+            PREVIEW_BG,
+            PREVIEW_STUDIO_EXPOSURE,
+            PREVIEW_STUDIO_INTENSITY,
+            PREVIEW_STUDIO_ROTATE_Z,
+            PREVIEW_STUDIO_WORLD_SPACE,
+        )
 
         sh.light = "STUDIO"
         sh.show_specular_highlight = True
         sh.show_shadows = False
         try:
-            sh.studiolight_intensity = 1.15
-            sh.studiolight_rotate_z = 0.4
+            sh.use_world_space_lighting = bool(PREVIEW_STUDIO_WORLD_SPACE)
+            sh.studiolight_intensity = float(PREVIEW_STUDIO_INTENSITY)
+            sh.studiolight_rotate_z = float(PREVIEW_STUDIO_ROTATE_Z)
         except Exception:
             pass
         if _has_image_textures():
@@ -282,7 +303,7 @@ def _setup_workbench(scene, mode="texture", size=256):
         try:
             scene.view_settings.view_transform = "Standard"
             scene.view_settings.look = "None"
-            scene.view_settings.exposure = 0.0
+            scene.view_settings.exposure = float(PREVIEW_STUDIO_EXPOSURE)
         except Exception:
             pass
         try:
@@ -911,6 +932,9 @@ def analyze(job):
             scene_fps = 24.0
         from charpipe.preview import (
             PREVIEW_HEIGHT,
+            PREVIEW_STUDIO_EXPOSURE,
+            PREVIEW_STUDIO_INTENSITY,
+            PREVIEW_STUDIO_WORLD_SPACE,
             camera_plan,
             follow_center,
             metric_sample_frames,
@@ -960,6 +984,9 @@ def analyze(job):
                 "size": PREVIEW_HEIGHT,
                 "exclusive_end": prev["exclusive_end"],
                 "follow": plan["follow"],
+                "world_space_lighting": bool(PREVIEW_STUDIO_WORLD_SPACE),
+                "studio_intensity": float(PREVIEW_STUDIO_INTENSITY),
+                "exposure": float(PREVIEW_STUDIO_EXPOSURE),
             }
             mot_dir = os.path.join(out_dir, "motion_frames")
             os.makedirs(mot_dir, exist_ok=True)
@@ -991,7 +1018,13 @@ def analyze(job):
         }
 
     # Turntable of rest — locked camera, same lit preview shading as motion.
-    from charpipe.preview import PREVIEW_HEIGHT, camera_plan
+    from charpipe.preview import (
+        PREVIEW_HEIGHT,
+        PREVIEW_TURNTABLE_FPS,
+        PREVIEW_TURNTABLE_N,
+        camera_plan,
+        turntable_angles,
+    )
 
     tt_dir = os.path.join(out_dir, "turntable_frames")
     os.makedirs(tt_dir, exist_ok=True)
@@ -1003,9 +1036,8 @@ def analyze(job):
     rest_pts = _evaluated_positions(meshes)
     yaw_fwd = Vector(frame["forward"])
     yaw_side = Vector(frame["side"])
-    tt_angles = tuple(i * 30.0 for i in range(12))
     tt_looks = []
-    for ang in tt_angles:
+    for ang in turntable_angles(PREVIEW_TURNTABLE_N):
         rad = math.radians(ang)
         tt_looks.append((yaw_fwd * math.cos(rad) + yaw_side * math.sin(rad)).normalized())
     # One ortho_scale for every yaw so the figure does not resize as it turns.
@@ -1025,7 +1057,8 @@ def analyze(job):
         _apply_ortho_camera(scene, cam_obj, tuple(look), frame["up"], tt_center, tt_scale)
         _render_png(os.path.join(tt_dir, f"frame_{i:04d}.png"))
     result["turntable_frames_dir"] = tt_dir
-    result["turntable_fps"] = 12
+    result["turntable_fps"] = PREVIEW_TURNTABLE_FPS
+    result["turntable_n"] = len(tt_looks)
     return result
 
 

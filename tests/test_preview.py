@@ -9,12 +9,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from charpipe.preview import (
+    PREVIEW_STUDIO_INTENSITY,
+    PREVIEW_STUDIO_WORLD_SPACE,
+    PREVIEW_TURNTABLE_FPS,
+    PREVIEW_TURNTABLE_N,
     camera_plan,
     is_cyclic_clip,
     metric_sample_frames,
     preview_times,
     projected_span,
     split_frame,
+    turntable_angles,
 )
 
 
@@ -140,6 +145,29 @@ class LockedCamera(unittest.TestCase):
         self.assertTrue(plan["follow"])
         self.assertIsNone(plan["center"])
         self.assertAlmostEqual(plan["ortho_scale"], 1.0, places=5)
+
+
+class PreviewLightingAndTurntable(unittest.TestCase):
+    def test_studio_light_is_camera_space_and_bright(self):
+        self.assertFalse(PREVIEW_STUDIO_WORLD_SPACE)
+        self.assertGreaterEqual(PREVIEW_STUDIO_INTENSITY, 1.8)
+        with open(os.path.join(ROOT, "charpipe", "blender", "analyze.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("PREVIEW_STUDIO_WORLD_SPACE", src)
+        self.assertIn("use_world_space_lighting = bool(PREVIEW_STUDIO_WORLD_SPACE)", src)
+        # Default shading must not force world-locked studio light.
+        self.assertNotIn("use_world_space_lighting = True", src)
+
+    def test_turntable_has_even_steps_and_enough_frames(self):
+        self.assertGreaterEqual(PREVIEW_TURNTABLE_N, 24)
+        self.assertGreaterEqual(PREVIEW_TURNTABLE_FPS, 24.0)
+        angs = turntable_angles()
+        self.assertEqual(len(angs), PREVIEW_TURNTABLE_N)
+        self.assertEqual(angs[0], 0.0)
+        self.assertLess(angs[-1], 360.0)
+        dts = [angs[i + 1] - angs[i] for i in range(len(angs) - 1)]
+        self.assertLess(max(dts) - min(dts), 1e-9)
+        self.assertAlmostEqual(dts[0] + angs[-1], 360.0, places=6)
 
 
 if __name__ == "__main__":
