@@ -1,8 +1,15 @@
-"""Minimal PNG read/write (8-bit grey/RGB/RGBA) using stdlib zlib."""
+"""Minimal PNG read/write (8-bit grey/RGB/RGBA) using stdlib zlib.
+
+JPEG/WebP decode goes through ffmpeg when present (ordinary drawings are often
+JPEG bytes saved with a .png extension).
+"""
 
 from __future__ import annotations
 
+import os
 import struct
+import subprocess
+import tempfile
 import zlib
 
 
@@ -47,6 +54,55 @@ def _paeth(a, b, c):
     if pb <= pc:
         return b
     return c
+
+
+def sniff_image(path) -> str:
+    """Return 'png' | 'jpeg' | 'webp' | 'unknown' from magic bytes, not the extension."""
+    with open(path, "rb") as fh:
+        b = fh.read(16)
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if b[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "webp"
+    return "unknown"
+
+
+def load_rgba(path) -> dict:
+    """Decode PNG, or JPEG/WebP via ffmpeg, to an RGBA dict like read_png."""
+    kind = sniff_image(path)
+    if kind == "png":
+        return read_png(path)
+    if kind in ("jpeg", "webp"):
+        from .paths import ffmpeg_bin
+
+        ff = ffmpeg_bin()
+        if not ff:
+            raise ValueError(
+                f"Image is {kind.upper()} (not PNG). Install ffmpeg to decode it, "
+                "or export the reference as a real PNG."
+            )
+        fd, dest = tempfile.mkstemp(prefix="charpipe_img_", suffix=".png")
+        os.close(fd)
+        try:
+            r = subprocess.run(
+                [ff, "-y", "-i", path, "-frames:v", "1", dest],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0 or not os.path.isfile(dest) or os.path.getsize(dest) < 32:
+                err = (r.stderr or r.stdout or "")[-240:]
+                raise ValueError(f"Could not decode {kind.upper()} image: {err or 'ffmpeg failed'}")
+            return read_png(dest)
+        finally:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    raise ValueError(
+        f"Not a PNG/JPEG/WebP image (sniffed {kind}). "
+        "Ordinary drawings work as PNG or JPEG; this file could not be decoded."
+    )
 
 
 def read_png(path) -> dict:
@@ -160,22 +216,104 @@ def read_png_bytes(data: bytes) -> dict:
     return {"width": width, "height": height, "mode": "RGBA", "pixels": pixels}
 
 
+def _luma(r, g, b):
+    return (r * 3 + g * 6 + b) // 10
+
+
+def _color_dist(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+
 def silhouette_mask(png: dict, *, luma_thresh: int = 18) -> bytes:
-    """1 byte per pixel, 255 = foreground. Uses alpha if present, else luma."""
+    """1 byte per pixel, 255 = foreground.
+
+    Transparent studio renders use alpha. Opaque drawings (light paper, JPEG
+    turnarounds) flood-fill from the image border so the paper is background
+    even when it is brighter than the figure.
+    """
     w, h, px = png["width"], png["height"], png["pixels"]
-    mask = bytearray(w * h)
-    for i in range(w * h):
-        r, g, b, a = px[i * 4 : i * 4 + 4]
-        if a < 12:
-            mask[i] = 0
-        else:
-            luma = (r * 3 + g * 6 + b) // 10
-            # Dark studio bg is near-black; treat near-bg as empty.
-            mask[i] = 255 if luma >= luma_thresh or a < 250 else 255
-            if luma < luma_thresh and a > 250:
+    n = w * h
+    n_trans = 0
+    for i in range(n):
+        if px[i * 4 + 3] < 12:
+            n_trans += 1
+    mask = bytearray(n)
+    if n_trans > 0.02 * n:
+        for i in range(n):
+            a = px[i * 4 + 3]
+            if a < 12:
                 mask[i] = 0
-            elif a >= 12:
-                mask[i] = 255
+            else:
+                r, g, b = px[i * 4], px[i * 4 + 1], px[i * 4 + 2]
+                luma = _luma(r, g, b)
+                # Dark studio bg with opaque film: near-black is empty.
+                if a > 250 and luma < luma_thresh:
+                    mask[i] = 0
+                else:
+                    mask[i] = 255
+        return bytes(mask)
+
+    # Opaque image: sample corners as paper, flood from every border pixel
+    # close to that color.
+    corners = (
+        0,
+        (w - 1) * 4,
+        (h - 1) * w * 4,
+        ((h - 1) * w + (w - 1)) * 4,
+    )
+    br = sum(px[i] for i in corners) // 4
+    bg = sum(px[i + 1] for i in corners) // 4
+    bb = sum(px[i + 2] for i in corners) // 4
+    bg_rgb = (br, bg, bb)
+    # Paper vs ink: 40/255 per channel is enough for anti-aliased line art.
+    thresh = 48 * 3
+    is_bg = bytearray(n)
+    for i in range(n):
+        r, g, b = px[i * 4], px[i * 4 + 1], px[i * 4 + 2]
+        if _color_dist((r, g, b), bg_rgb) <= thresh:
+            is_bg[i] = 1
+    visited = bytearray(n)
+    stack = []
+    for x in range(w):
+        stack.append(x)
+        stack.append((h - 1) * w + x)
+    for y in range(h):
+        stack.append(y * w)
+        stack.append(y * w + (w - 1))
+    while stack:
+        i = stack.pop()
+        if i < 0 or i >= n or visited[i]:
+            continue
+        visited[i] = 1
+        if not is_bg[i]:
+            continue
+        mask[i] = 0  # background
+        x = i % w
+        y = i // w
+        if x > 0:
+            stack.append(i - 1)
+        if x + 1 < w:
+            stack.append(i + 1)
+        if y > 0:
+            stack.append(i - w)
+        if y + 1 < h:
+            stack.append(i + w)
+    for i in range(n):
+        if not visited[i] or not is_bg[i]:
+            mask[i] = 255
+        # visited + is_bg already 0
+    # If flood ate almost everything or almost nothing, fall back to luma vs paper.
+    n_fg = sum(1 for v in mask if v)
+    if n_fg < 0.01 * n or n_fg > 0.94 * n:
+        paper_luma = _luma(*bg_rgb)
+        dark_paper = paper_luma < 80
+        for i in range(n):
+            r, g, b = px[i * 4], px[i * 4 + 1], px[i * 4 + 2]
+            luma = _luma(r, g, b)
+            if dark_paper:
+                mask[i] = 255 if luma >= luma_thresh else 0
+            else:
+                mask[i] = 255 if abs(luma - paper_luma) > 28 else 0
     return bytes(mask)
 
 
@@ -191,6 +329,57 @@ def iou_masks(a: bytes, b: bytes) -> float:
         if aa or bb:
             union += 1
     return inter / union if union else 1.0
+
+
+def crop_to_foreground(png: dict, mask: bytes, *, pad=0.08):
+    """Crop RGBA + mask to the foreground bbox so off-center drawings still compare."""
+    w, h, px = png["width"], png["height"], png["pixels"]
+    xs = [i % w for i, v in enumerate(mask) if v > 127]
+    ys = [i // w for i, v in enumerate(mask) if v > 127]
+    if not xs:
+        return png, mask
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    bw, bh = x1 - x0 + 1, y1 - y0 + 1
+    pxpad = int(max(bw, bh) * pad) + 1
+    x0 = max(0, x0 - pxpad)
+    y0 = max(0, y0 - pxpad)
+    x1 = min(w - 1, x1 + pxpad)
+    y1 = min(h - 1, y1 + pxpad)
+    nw, nh = x1 - x0 + 1, y1 - y0 + 1
+    out = bytearray(nw * nh * 4)
+    out_m = bytearray(nw * nh)
+    for y in range(nh):
+        sy = y0 + y
+        for x in range(nw):
+            sx = x0 + x
+            di = (y * nw + x)
+            si = sy * w + sx
+            out[di * 4 : di * 4 + 4] = px[si * 4 : si * 4 + 4]
+            out_m[di] = mask[si]
+    cropped = {"width": nw, "height": nh, "mode": "RGBA", "pixels": bytes(out)}
+    return cropped, bytes(out_m)
+
+
+def letterbox_mask(mask: bytes, sw: int, sh: int, tw: int, th: int) -> bytes:
+    """Fit a 1-byte mask into tw×th without stretching; pad with 0 (background)."""
+    if sw < 1 or sh < 1:
+        return bytes(tw * th)
+    scale = min(tw / sw, th / sh)
+    nw = max(1, int(round(sw * scale)))
+    nh = max(1, int(round(sh * scale)))
+    ox = (tw - nw) // 2
+    oy = (th - nh) // 2
+    out = bytearray(tw * th)
+    for y in range(nh):
+        sy = min(sh - 1, y * sh // nh)
+        for x in range(nw):
+            sx = min(sw - 1, x * sw // nw)
+            dx = ox + x
+            dy = oy + y
+            if 0 <= dx < tw and 0 <= dy < th:
+                out[dy * tw + dx] = mask[sy * sw + sx]
+    return bytes(out)
 
 
 def letterbox(src: dict, tw: int, th: int, fill=(8, 10, 14, 255)) -> dict:

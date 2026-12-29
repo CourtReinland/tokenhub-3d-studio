@@ -169,10 +169,21 @@ def build_sheet(
 
 
 def _png_panel(path, size=PANEL):
-    from .pngutil import letterbox, read_png
+    from .pngutil import letterbox, load_rgba
 
-    png = letterbox(read_png(path), size, size)
+    png = letterbox(load_rgba(path), size, size)
     return png["pixels"]
+
+
+def _silhouette_panel(path, size=PANEL):
+    """White figure on black from a Blender silhouette (alpha or flood-fill)."""
+    from .pngutil import letterbox_mask, load_rgba, silhouette_mask
+
+    raw = load_rgba(path)
+    mask = letterbox_mask(
+        silhouette_mask(raw), raw["width"], raw["height"], size, size,
+    )
+    return _silhouette(mask, size)
 
 
 def build_sheet_from_blender(blend_result, checks, out_path, *, size=PANEL):
@@ -189,7 +200,7 @@ def build_sheet_from_blender(blend_result, checks, out_path, *, size=PANEL):
         ("l_forearm_twist", "TWIST"),
         ("l_elbow_90_heatmap", "ELBOW HEAT"),
         ("l_knee_90_heatmap", "KNEE HEAT"),
-        ("rest_silhouette", "SILHOUETTE"),
+        ("rest_silhouette", "SILHOUETTE"),  # special-cased below
         ("l_shoulder_up", "SHOULDER UP"),
         ("l_hip_flex", "HIP FLEX"),
     ]
@@ -198,7 +209,10 @@ def build_sheet_from_blender(blend_result, checks, out_path, *, size=PANEL):
         path = panels_map.get(key)
         if path and os.path.isfile(path):
             try:
-                panels.append((_png_panel(path, size), title))
+                if key == "rest_silhouette":
+                    panels.append((_silhouette_panel(path, size), title))
+                else:
+                    panels.append((_png_panel(path, size), title))
             except Exception:
                 continue
     if checks:

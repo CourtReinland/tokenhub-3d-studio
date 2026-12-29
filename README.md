@@ -54,11 +54,12 @@ Works on an existing **GLB** with no API key. FBX/OBJ need Blender to import.
 
 Measures:
 
-- likeness vs optional reference PNGs: aspect-preserving letterbox, multi-view, plus color MAE when a textured Blender render exists (untextured silhouettes are never a full likeness score)
+- likeness vs optional reference drawings (PNG or JPEG, including JPEG bytes named `.png`): opaque paper backgrounds are flood-filled so ordinary turnarounds work; left/right views sit on the character's matching side; a check that cannot run names the reason per view
 - shape: tube-like limbs, topology **after welding UV-seam duplicates** (a handful of leftover non-manifold edges is `WARN`, not a model-wide fail), skeleton plausibility
 - deformation across meshes actually skinned to the tested joints (not a leftover hat named `Mesh_13`); ROM uses **anatomical** character-space poses (knees back, elbows forward, hips flex forward, shoulders up, twist about the limb). Stretch is **joint-neighborhood** + local cross-section, not AABB volume. Low-influence bones (few direct verts) are labelled `low_influence`, not unskinned. Rigid node-assembled models get `not_applicable`, not PASS
 - optional comparison to a **local** known-good rig **per body region** (all bones of torso/head/arms/legs, including split spines), not bone-for-bone. Reference profiles are cached under `~/.hy3d_qa/ref_profiles/`
-- motion_loop samples **embedded animations** in Blender (snapping, loop continuity, foot sliding on in-place clips). ROM poses are scored under deformation_rom, not as a fake loop
+- motion_loop samples **embedded animations** in Blender at scene speed. Snap is a heights/second outlier (independent of sample count, fps, and model scale). In-place locomotion does not treat treadmill foot travel as sliding. The motion clip is a textured 512px front-¾ loop at real fps, not a 256px 8 fps flipbook. ROM poses are scored under deformation_rom, not as a fake loop
+- when Blender is present, stdlib LBS ROM is skipped (UV-split meshes report absurd stretch); the known-good **reference** comparison is kept on the Blender `deformation_rom` result
 - overall **FAIL** if any ran check FAILs; **incomplete** if most checks are `not_run` / `not_applicable` (that is not a PASS)
 
 Then applies **conservative local repairs** (weight normalize + 1-ring smooth). Tube inflate and candy-wrapper rebind stay available but are **not** applied automatically — they were fixture-specific. A change is kept only if the score improves and held-out likeness / topology do not regress. If nothing changed, `repaired.glb` is a **byte copy** of the input (textures, UVs, materials, animations, node counts preserved). FBX/Blend imports write converted GLBs into the output/cache folder, not beside the source.

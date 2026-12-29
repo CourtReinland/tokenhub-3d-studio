@@ -226,6 +226,48 @@ def describe_pose_motion(mesh, pose_name, bone_map=None) -> dict:
     }
 
 
+def rest_view_look(frame, view):
+    """Camera look vector for `_frame_ortho_camera`: camera at center-look.
+
+    Named sides are the *character's* left/right (not the viewer's). A LEFT
+    view sits on the character's left and looks toward their right, so a
+    left-profile drawing matches the render.
+    """
+    side = frame["side"]  # character right
+    if view in ("front",):
+        return frame["back"]
+    if view in ("back",):
+        return frame["forward"]
+    if view in ("left", "l"):
+        return side
+    if view in ("right", "r"):
+        return vec_scale(side, -1.0)
+    if view in ("three_quarter", "3/4", "tq"):
+        return vec_norm(vec_add(frame["back"], vec_scale(side, 0.55)))
+    return frame["back"]
+
+
+def pose_camera_look(name, want, axis, frame):
+    """Look dir so the bent joint reads as an L, from the outside of the limb.
+
+    Twist is viewed from the front (not down the forearm). Flex uses the hinge
+    axis, signed so the camera sits outside the body (other limb does not occlude).
+    """
+    if want == "twist":
+        return frame["back"]
+    hinge = vec_norm(axis)
+    if name.startswith("l_"):
+        outside = vec_scale(frame["side"], -1.0)
+    elif name.startswith("r_"):
+        outside = frame["side"]
+    else:
+        outside = frame["side"]
+    if vec_dot(hinge, outside) < 0:
+        hinge = vec_scale(hinge, -1.0)
+    # loc = center - look * dist → look = -outside_hinge puts the camera outside.
+    return vec_scale(hinge, -1.0)
+
+
 def hinge_camera(origin, axis, up, distance):
     """Camera looking at origin along the flex hinge so a 90° bend reads in profile."""
     look = vec_norm(axis)

@@ -55,7 +55,8 @@ def _load_model(path, cache_dir=None) -> dict:
     raise RuntimeError(f"Unsupported model type {ext}. Use GLB (or FBX with Blender).")
 
 
-def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_out=None):
+def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_out=None,
+             skip_rom=False, skip_pose_frames=False):
     held_out = held_out or ("back", "three_quarter")
     loop_views = None
     if ref_images:
@@ -67,7 +68,7 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
         limb_thickness(mesh, bone_map),
         weight_quality(mesh),
         likeness_vs_images(rest, mesh.indices, ref_images or {}, loop_views=loop_views),
-        deformation_rom(mesh, bone_map, reference_mesh),
+        deformation_rom(mesh, bone_map, reference_mesh, skip_candidate=skip_rom),
     ]
     from .metrics import _pose_overrides_for_rom
     poses = _pose_overrides_for_rom(mesh, bone_map)
@@ -84,8 +85,9 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
             "motion_loop",
             "No animation tracks. ROM poses are scored under deformation_rom, not as a fake loop.",
         ))
-    # Still build ROM frames for the diagnostic sheet / optional video.
-    if len(poses) > 1:
+    # ROM frames for the diagnostic sheet / optional video. Skip when Blender
+    # will measure and render — stdlib LBS on UV-split meshes is misleading.
+    if not skip_pose_frames and len(poses) > 1:
         frames = [posed_positions(mesh, ov) for _, ov in poses]
         rest_f = frames[0]
         for name, pos in zip((n for n, _ in poses), frames):
@@ -165,15 +167,22 @@ def run_selfcheck(
 
     from .metrics import _pose_overrides_for_rom
 
-    def _posed_map(m, ev):
+    use_blender = bool(blender_bin())
+
+    def _posed_map(m, ev, rest_only=False):
         posed = {"rest": posed_positions(m, None)}
+        if rest_only:
+            return posed
         for name, ov in _pose_overrides_for_rom(m, bone_map):
             posed[name] = posed_positions(m, ov)
         return posed
 
     for it in range(max_repair_iters + 1):
-        ev = evaluate(current, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
-        posed = _posed_map(current, ev)
+        ev = evaluate(
+            current, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
+            skip_rom=use_blender, skip_pose_frames=use_blender,
+        )
+        posed = _posed_map(current, ev, rest_only=use_blender)
         sheet_path = os.path.join(out_dir, f"sheet_iter{it}.png")
         sheet = build_sheet(current, posed, checks=ev["checks"], out_path=sheet_path)
         if before_rasters is None:
@@ -198,7 +207,10 @@ def run_selfcheck(
             history[-1]["repair_kept"] = False
             history[-1]["repair_rejected_reason"] = "nothing changed"
             break
-        ev2 = evaluate(candidate, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
+        ev2 = evaluate(
+            candidate, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
+            skip_rom=use_blender, skip_pose_frames=use_blender,
+        )
         improved = (ev2["score"].get("score") or -1) > (ev["score"].get("score") or -1) + 1e-4
         if improved and not held_out_regressed(ev, ev2):
             current = candidate
@@ -214,8 +226,12 @@ def run_selfcheck(
             break
 
     final_mesh = best["mesh"]
-    final_eval = best["eval"] if best["iteration"] == (history[-1]["iteration"] if history else 0) and not accepted_repair else evaluate(final_mesh, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map)
-    posed = _posed_map(final_mesh, final_eval)
+    reuse_best = best["iteration"] == (history[-1]["iteration"] if history else 0) and not accepted_repair
+    final_eval = best["eval"] if reuse_best else evaluate(
+        final_mesh, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
+        skip_rom=use_blender, skip_pose_frames=use_blender,
+    )
+    posed = _posed_map(final_mesh, final_eval, rest_only=use_blender)
     frames = final_eval.get("frames") or [posed["rest"]]
 
     repaired_path = os.path.join(out_dir, "repaired.glb")
@@ -235,11 +251,13 @@ def run_selfcheck(
     if b:
         from .blender_backend import analyze_character
         blend_dir = os.path.join(out_dir, "blender")
-        blend = analyze_character(repaired_path, blend_dir, timeout=480)
+        blend = analyze_character(repaired_path, blend_dir, timeout=600)
         if blend.get("ok"):
             renderer = "blender_workbench"
             final_eval["checks"] = _merge_blender_checks(
-                final_eval["checks"], blend, ref_images=ref_images, posed=posed, mesh=final_mesh,
+                final_eval["checks"], blend,
+                ref_images=ref_images, posed=posed, mesh=final_mesh,
+                reference_mesh=ref_mesh, bone_map=bone_map,
             )
             final_eval["score"] = overall_score(final_eval["checks"])
             build_sheet_from_blender(blend, final_eval["checks"], sheet_path)
@@ -247,8 +265,18 @@ def run_selfcheck(
                 blend.get("turntable_frames_dir"),
                 blend.get("motion_frames_dir"),
                 out_dir,
+                fps_turntable=8,
+                fps_motion=blend.get("motion_fps") or 24,
             )
         else:
+            # Blender failed: fill in stdlib ROM so we still have a real score.
+            posed = _posed_map(final_mesh, final_eval, rest_only=False)
+            std_eval = evaluate(
+                final_mesh, ref_images=ref_images, reference_mesh=ref_mesh,
+                bone_map=bone_map, skip_rom=False, skip_pose_frames=False,
+            )
+            final_eval = std_eval
+            frames = final_eval.get("frames") or [posed["rest"]]
             build_sheet(
                 final_mesh, posed,
                 before_rasters=before_rasters if accepted_repair else None,
@@ -326,21 +354,33 @@ def run_selfcheck(
     return report
 
 
-def _merge_blender_checks(checks, blend, *, ref_images=None, posed=None, mesh=None):
-    """Replace ROM / motion / likeness with Blender-evaluated results when present."""
+def _merge_blender_checks(checks, blend, *, ref_images=None, posed=None, mesh=None,
+                          reference_mesh=None, bone_map=None):
+    """Replace ROM / motion / likeness with Blender-evaluated results when present.
+
+    The stdlib `reference` block (known-good per-region stretch) is kept even
+    though Blender replaces the rest of `deformation_rom`.
+    """
     by = {c["name"]: c for c in checks}
     deform = blend.get("deformation")
     if deform:
-        by["deformation_rom"] = {
-            "name": "deformation_rom",
-            **deform,
-        }
+        prev = by.get("deformation_rom") or {}
+        merged = {"name": "deformation_rom", **deform}
+        if reference_mesh is not None and mesh is not None:
+            from .metrics import _reference_row
+            merged["reference"] = _reference_row(
+                mesh, bone_map, reference_mesh, deform.get("regions"),
+            )
+        elif prev.get("reference") and not merged.get("reference"):
+            merged["reference"] = prev["reference"]
+        by["deformation_rom"] = merged
     motion = blend.get("motion")
     if motion:
         by["motion_loop"] = {"name": "motion_loop", **motion}
     panels = blend.get("panels") or {}
     render_pngs = {}
     for view, key in (("front", "rest_front_tex"), ("left", "rest_left"), ("back", "rest_back"),
+                      ("right", "rest_right"),
                       ("three_quarter", "rest_three_quarter")):
         if key in panels:
             render_pngs[view] = panels[key]

@@ -214,42 +214,49 @@ def _has_image_textures():
     return False
 
 
-def _setup_workbench(scene, mode="texture"):
+def _setup_workbench(scene, mode="texture", size=256):
     scene.render.engine = "BLENDER_WORKBENCH"
     scene.render.film_transparent = True
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
-    scene.render.resolution_x = 256
-    scene.render.resolution_y = 256
+    scene.render.resolution_x = int(size)
+    scene.render.resolution_y = int(size)
     scene.render.resolution_percentage = 100
     try:
         scene.render.dither_intensity = 0.0
     except Exception:
         pass
     sh = scene.display.shading
-    sh.light = "STUDIO"
-    sh.show_shadows = True
-    sh.show_specular_highlight = True
-    sh.cavity_type = "BOTH"
-    sh.show_cavity = True
+    # Even lighting: no shadows/cavity so all sides of a limb read the same.
+    sh.show_shadows = False
+    sh.show_specular_highlight = False
+    sh.show_cavity = False
     try:
         sh.use_world_space_lighting = True
-        sh.studiolight_intensity = 1.15
+        sh.studiolight_intensity = 1.0
     except Exception:
         pass
-    if mode == "grey":
+    if mode == "silhouette":
+        sh.light = "FLAT"
         sh.color_type = "SINGLE"
-        sh.single_color = (0.62, 0.64, 0.68)
+        sh.single_color = (1.0, 1.0, 1.0)
+        scene.render.film_transparent = True
+    elif mode == "grey":
+        sh.light = "FLAT"
+        sh.color_type = "SINGLE"
+        sh.single_color = (0.72, 0.74, 0.78)
     elif mode == "vertex":
+        sh.light = "FLAT"
         sh.color_type = "VERTEX"
-    elif mode == "texture" and _has_image_textures():
-        sh.color_type = "TEXTURE"
     else:
-        # Material/base color when no JPEG/PNG/WebP is on the mesh.
-        sh.color_type = "MATERIAL"
+        sh.light = "FLAT"
+        if mode == "texture" and _has_image_textures():
+            sh.color_type = "TEXTURE"
+        else:
+            sh.color_type = "MATERIAL"
 
 
-def _frame_ortho_camera(scene, cam_obj, pts, look_dir, up, target=None):
+def _frame_ortho_camera(scene, cam_obj, pts, look_dir, up, target=None, pad=1.32):
     mn, mx = _bbox(pts)
     center = Vector(((mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5))
     if target is not None:
@@ -275,7 +282,7 @@ def _frame_ortho_camera(scene, cam_obj, pts, look_dir, up, target=None):
         r = Vector(p) - center
         us.append(r.dot(right))
         vs.append(r.dot(true_up))
-    span = max(max(us) - min(us), max(vs) - min(vs), 0.05) * 1.18
+    span = max(max(us) - min(us), max(vs) - min(vs), 0.05) * float(pad)
     cam.ortho_scale = span
     scene.camera = cam_obj
 
@@ -286,9 +293,24 @@ def _render_png(path):
     return path
 
 
-def _set_vertex_colors(meshes, rest_pts, posed_pts, height):
-    """Color original mesh verts by displacement (rest→posed). Concat order matches _evaluated_positions."""
-    span = max(height, 1e-4)
+def _set_stretch_colors(meshes, rest_pts, posed_pts, rest_edges, vis):
+    """Color neighborhood verts by local edge stretch; rigid child motion stays cool."""
+    vis_set = set(vis or [])
+    heat = [0.0] * len(rest_pts)
+    for a, b in rest_edges:
+        if a not in vis_set and b not in vis_set:
+            continue
+        if a >= len(rest_pts) or b >= len(rest_pts) or a >= len(posed_pts) or b >= len(posed_pts):
+            continue
+        r0 = (Vector(rest_pts[b]) - Vector(rest_pts[a])).length
+        if r0 < 1e-5:
+            continue
+        r1 = (Vector(posed_pts[b]) - Vector(posed_pts[a])).length
+        s = (max(r1 / r0, r0 / max(r1, 1e-12)) - 1.0)
+        if s > heat[a]:
+            heat[a] = s
+        if s > heat[b]:
+            heat[b] = s
     i = 0
     for obj in meshes:
         me = obj.data
@@ -302,18 +324,20 @@ def _set_vertex_colors(meshes, rest_pts, posed_pts, height):
             pass
         n = len(me.vertices)
         for vi in range(n):
-            if i >= len(rest_pts) or i >= len(posed_pts):
+            if i >= len(heat):
                 break
-            dx = posed_pts[i][0] - rest_pts[i][0]
-            dy = posed_pts[i][1] - rest_pts[i][1]
-            dz = posed_pts[i][2] - rest_pts[i][2]
-            mag = math.sqrt(dx * dx + dy * dy + dz * dz) / span
-            t = max(0.0, min(1.0, mag * 6.0))
-            r = min(1.0, 0.15 + t * 1.4)
-            g = max(0.0, 0.9 - abs(t - 0.45) * 1.8)
-            b = max(0.0, 1.0 - t * 1.2)
+            if i not in vis_set:
+                col = (0.42, 0.44, 0.48, 1.0)
+            else:
+                t = max(0.0, min(1.0, heat[i] / 0.45))
+                col = (
+                    min(1.0, 0.12 + t * 1.5),
+                    max(0.0, 0.85 - abs(t - 0.4) * 1.9),
+                    max(0.0, 1.0 - t * 1.25),
+                    1.0,
+                )
             try:
-                attr.data[vi].color = (r, g, b, 1.0)
+                attr.data[vi].color = col
             except Exception:
                 pass
             i += 1
@@ -386,7 +410,8 @@ def analyze(job):
         character_frame,
         flex_axis,
         want_vector,
-        hinge_camera,
+        pose_camera_look,
+        rest_view_look,
     )
 
     src = job["src"]
@@ -475,20 +500,18 @@ def analyze(job):
     result["frame"] = {k: [round(x, 5) for x in v] for k, v in frame.items()}
 
     # _frame_ortho_camera places the camera at center - look*dist, looking along
-    # `look`. To see the face, look from in front (along -forward).
+    # `look`. Named sides are the character's left/right.
     rest_views = {
-        "front": (frame["back"], frame["up"]),
-        "three_quarter": (
-            (Vector(frame["back"]) + Vector(frame["side"]) * 0.55).normalized(),
-            frame["up"],
-        ),
-        "left": (tuple(-Vector(frame["side"])), frame["up"]),
-        "back": (frame["forward"], frame["up"]),
+        "front": (rest_view_look(frame, "front"), frame["up"]),
+        "three_quarter": (rest_view_look(frame, "three_quarter"), frame["up"]),
+        "left": (rest_view_look(frame, "left"), frame["up"]),
+        "right": (rest_view_look(frame, "right"), frame["up"]),
+        "back": (rest_view_look(frame, "back"), frame["up"]),
     }
 
-    def render_view(name, look, up, mode, pts=None, target=None):
-        _setup_workbench(scene, mode)
-        _frame_ortho_camera(scene, cam_obj, pts or rest_pts, look, up, target=target)
+    def render_view(name, look, up, mode, pts=None, target=None, size=256, pad=1.32):
+        _setup_workbench(scene, mode, size=size)
+        _frame_ortho_camera(scene, cam_obj, pts or rest_pts, look, up, target=target, pad=pad)
         path = os.path.join(panel_dir, f"{name}.png")
         _render_png(path)
         result["panels"][name] = path
@@ -498,9 +521,9 @@ def analyze(job):
     render_view("rest_front_grey", rest_views["front"][0], rest_views["front"][1], "grey")
     render_view("rest_three_quarter", rest_views["three_quarter"][0], rest_views["three_quarter"][1], "texture")
     render_view("rest_left", rest_views["left"][0], rest_views["left"][1], "texture")
+    render_view("rest_right", rest_views["right"][0], rest_views["right"][1], "texture")
     render_view("rest_back", rest_views["back"][0], rest_views["back"][1], "texture")
-    # silhouette = grey with transparent film (already on)
-    render_view("rest_silhouette", rest_views["front"][0], rest_views["front"][1], "grey")
+    render_view("rest_silhouette", rest_views["front"][0], rest_views["front"][1], "silhouette")
 
     skinned_ok = bool(_skinned_meshes())
     if not arm or not roles or not skinned_ok:
@@ -573,7 +596,9 @@ def analyze(job):
                         continue
                     if a >= len(rest_pts) or b >= len(rest_pts) or a >= len(posed_pts) or b >= len(posed_pts):
                         continue
-                    r0 = (Vector(rest_pts[b]) - Vector(rest_pts[a])).length or 1e-8
+                    r0 = (Vector(rest_pts[b]) - Vector(rest_pts[a])).length
+                    if r0 < 1e-5:
+                        continue
                     r1 = (Vector(posed_pts[b]) - Vector(posed_pts[a])).length
                     if r1 <= 1e-12:
                         ratios.append(99.0)
@@ -602,31 +627,50 @@ def analyze(job):
                 "dot_side": round(delta.normalized().dot(Vector(frame["side"])) if delta.length > 1e-8 else 0.0, 4),
             }
 
-            # Render left-side bends from the hinge so the L is visible.
-            # Right-side poses still count toward metrics; skip the extra frames.
+            # Frame the whole bent joint (parent + child + neighborhood) from
+            # outside the limb, perpendicular to the bend plane.
             if not name.startswith("r_"):
-                cam = hinge_camera(tuple(origin), tuple(axis), frame["up"], height * 2.2)
-                hinge_up = frame["forward"] if abs(Vector(axis).normalized().dot(Vector(frame["up"]))) > 0.7 else frame["up"]
-                hood_pts = [posed_pts[i] for i in vis if i < len(posed_pts)] if vis else posed_pts
+                look = pose_camera_look(name, want, tuple(axis), frame)
+                look_v = Vector(look)
+                hinge_up = frame["forward"] if abs(look_v.dot(Vector(frame["up"]))) > 0.7 else frame["up"]
+                chain_names = {pb.name, child.name}
+                # Don't pull pelvis/spine into the crop — that lets the other
+                # limb occupy the frame. Upperarm as elbow parent is fine.
+                if pb.parent:
+                    pn = (pb.parent.name or "").lower()
+                    if not any(k in pn for k in ("hip", "pelvis", "spine", "chest", "waist")):
+                        chain_names.add(pb.parent.name)
+                if child.children:
+                    chain_names.add(child.children[0].name)
+                hood_pts = []
+                for gn, idxs in rest_groups.items():
+                    gnl = gn.lower()
+                    if any(n.lower() == gnl or n.lower() in gnl or gnl in n.lower() for n in chain_names):
+                        hood_pts.extend(posed_pts[i] for i in idxs if i < len(posed_pts))
+                hood_pts.append(tuple(origin))
+                hood_pts.append(tuple(posed_child))
+                if pb.parent:
+                    hood_pts.append(tuple(_bone_head_world(arm, pb.parent)))
+                if child.children:
+                    hood_pts.append(tuple(_bone_head_world(arm, child.children[0])))
+                else:
+                    hood_pts.append(tuple(_bone_tail_world(arm, child)))
                 if len(hood_pts) < 8:
-                    hood_pts = posed_pts
+                    hood_pts = [posed_pts[i] for i in vis if i < len(posed_pts)] or posed_pts
+                mid = (
+                    (origin[0] + posed_child[0]) * 0.5,
+                    (origin[1] + posed_child[1]) * 0.5,
+                    (origin[2] + posed_child[2]) * 0.5,
+                )
                 render_view(
-                    name,
-                    tuple(-Vector(cam["look"])),
-                    hinge_up,
-                    "texture",
-                    pts=hood_pts,
-                    target=tuple(origin),
+                    name, tuple(look), hinge_up, "texture",
+                    pts=hood_pts, target=mid, pad=1.28,
                 )
                 if name in ("l_elbow_90", "l_knee_90"):
-                    _set_vertex_colors(meshes, rest_pts, posed_pts, height)
+                    _set_stretch_colors(meshes, rest_pts, posed_pts, rest_edges, vis)
                     render_view(
-                        name + "_heatmap",
-                        tuple(-Vector(cam["look"])),
-                        hinge_up,
-                        "vertex",
-                        pts=hood_pts,
-                        target=tuple(origin),
+                        name + "_heatmap", tuple(look), hinge_up, "vertex",
+                        pts=hood_pts, target=mid, pad=1.28,
                     )
 
             pose_rows.append({
@@ -683,7 +727,9 @@ def analyze(job):
                     continue
                 if max(a, b) >= min(len(rest_pts), len(posed_pts)):
                     continue
-                r0 = (Vector(rest_pts[b]) - Vector(rest_pts[a])).length or 1e-8
+                r0 = (Vector(rest_pts[b]) - Vector(rest_pts[a])).length
+                if r0 < 1e-5:
+                    continue
                 r1 = (Vector(posed_pts[b]) - Vector(posed_pts[a])).length
                 ratios.append(max(r1 / r0, r0 / r1) if r1 > 1e-12 else 99.0)
             p95 = _percentile(ratios, 95) if ratios else 1.0
@@ -761,78 +807,58 @@ def analyze(job):
                 except Exception:
                     pass
         n_anim = max(0, fe - fs)
-        sample_n = min(12, max(4, n_anim + 1)) if n_anim >= 3 else 0
+        scene_fps = float(scene.render.fps) / max(float(getattr(scene.render, "fps_base", 1.0) or 1.0), 1e-6)
+        if scene_fps < 1.0:
+            scene_fps = 24.0
+        span = max(0, fe - fs)
+        n_span = span + 1
+        # Real-speed: every frame when short; subsample long clips but keep dt.
+        max_renders = 36
+        if n_span <= max_renders:
+            frame_step = 1
+            sample_frames = list(range(fs, fe + 1))
+        else:
+            frame_step = max(1, math.ceil(n_span / max_renders))
+            sample_frames = list(range(fs, fe + 1, frame_step))
+            if sample_frames[-1] != fe:
+                sample_frames.append(fe)
+        sample_n = len(sample_frames)
         if sample_n >= 4:
+            from charpipe.motion_metrics import score_clip
+
             frames = []
-            for i in range(sample_n):
-                f = fs + (fe - fs) * i / max(1, sample_n - 1)
-                scene.frame_set(int(round(f)))
+            for f in sample_frames:
+                scene.frame_set(int(f))
                 bpy.context.view_layer.update()
                 frames.append(_evaluated_positions(meshes))
-            # restore
             scene.frame_set(fs)
             bpy.context.view_layer.update()
-            # metrics
-            def vlen(a, b):
-                return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
-
-            first, last = frames[0], frames[-1]
-            step = max(1, len(first) // 800)
-            gap = sum(vlen(last[i], first[i]) for i in range(0, len(first), step)) / max(1, len(range(0, len(first), step)))
-            snaps = []
-            med_parts = []
-            for a, b in zip(frames, frames[1:]):
-                ds = [vlen(b[i], a[i]) for i in range(0, len(a), step)]
-                snaps.append(max(ds) if ds else 0.0)
-                med_parts.append(sorted(ds)[len(ds) // 2] if ds else 0.0)
-            max_snap = max(snaps) if snaps else 0.0
-            med_snap = sorted(med_parts)[len(med_parts) // 2] if med_parts else 0.0
-            # foot slide vs root travel
-            def foot_xz(fr):
-                ys = [p[1] for p in fr]
-                lo = min(ys)
-                pts = [p for p in fr if p[1] <= lo + height * 0.04]
-                if not pts:
-                    return (0.0, 0.0)
-                return (sum(p[0] for p in pts) / len(pts), sum(p[2] for p in pts) / len(pts))
-
-            f0 = foot_xz(first)
-            slides = [math.hypot(foot_xz(f)[0] - f0[0], foot_xz(f)[1] - f0[1]) for f in frames]
-            foot_slide = max(slides) if slides else 0.0
-            root = [((min(p[0] for p in f) + max(p[0] for p in f)) * 0.5,
-                     (min(p[2] for p in f) + max(p[2] for p in f)) * 0.5) for f in frames]
-            root_travel = max(math.hypot(r[0] - root[0][0], r[1] - root[0][1]) for r in root)
-            snap_fail = med_snap > 1e-6 and max_snap > max(0.25 * height, 12 * med_snap)
-            in_place = root_travel < 0.08 * height
-            slide_fail = in_place and foot_slide > 0.06 * height
-            loop_warn = gap > 0.04 * height
-            status = "FAIL" if snap_fail or slide_fail else ("WARN" if loop_warn else "PASS")
-            result["motion"] = {
-                "status": status,
-                "pass_": status != "FAIL",
-                "severity": "warning" if status == "WARN" else None,
-                "n_frames": sample_n,
-                "frame_start": fs,
-                "frame_end": fe,
-                "loop_gap": round(gap, 5),
-                "foot_slide": round(foot_slide, 5),
-                "max_frame_snap": round(max_snap, 5),
-                "root_travel": round(root_travel, 5),
-                "in_place": in_place,
-                "reason": (
-                    "snapping between frames" if snap_fail
-                    else ("foot sliding on in-place clip" if slide_fail
-                          else ("clip does not return to start (may not be a cycle)" if loop_warn else None))
-                ),
-            }
-            # motion frames for video
+            dt = frame_step / scene_fps
+            scored = score_clip(
+                frames,
+                height=height,
+                dt_sec=dt,
+                up=frame["up"],
+                side=frame["side"],
+                forward=frame["forward"],
+                fps=scene_fps,
+            )
+            scored["frame_start"] = fs
+            scored["frame_end"] = fe
+            scored["frame_step"] = frame_step
+            result["motion"] = scored
+            encode_fps = scene_fps / frame_step
+            result["motion_fps"] = encode_fps
+            # Front 3/4 textured, 512px — clear and cheap for ≤36 frames.
             mot_dir = os.path.join(out_dir, "motion_frames")
             os.makedirs(mot_dir, exist_ok=True)
-            for i, pts in enumerate(frames):
-                scene.frame_set(int(round(fs + (fe - fs) * i / max(1, sample_n - 1))))
+            look = rest_view_look(frame, "three_quarter")
+            for i, f in enumerate(sample_frames):
+                scene.frame_set(int(f))
                 bpy.context.view_layer.update()
-                _setup_workbench(scene, "texture")
-                _frame_ortho_camera(scene, cam_obj, pts, frame["forward"], frame["up"])
+                pts = frames[i]
+                _setup_workbench(scene, "texture", size=512)
+                _frame_ortho_camera(scene, cam_obj, pts, look, frame["up"], pad=1.12)
                 _render_png(os.path.join(mot_dir, f"frame_{i:04d}.png"))
             result["motion_frames_dir"] = mot_dir
         else:

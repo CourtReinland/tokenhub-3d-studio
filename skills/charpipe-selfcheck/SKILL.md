@@ -28,12 +28,14 @@ FBX import, Workbench renders (JPEG/PNG/WebP base color + lighting), anatomical 
 - `mesh_topology`: non-manifold **after welding UV-seam duplicates**. A handful of leftover non-manifold edges (≤8) is `WARN` (still `pass_`), not a model-wide fail.
 - `tube_limbs`: thickness/length per arm/leg. FAIL means pencil/tube limbs.
 - `skeleton_quality`: very short bones / low skin coverage reported as implausible.
-- `deformation_rom`: anatomical character-space poses (knees flex back, elbows forward for T/A-pose, hips flex forward, shoulders raise up, twist about the limb). Stretch is joint-neighborhood + cross-section collapse (AABB volume is not the metric). `low_influence` bones (e.g. Mixamo LeftArm with few verts) are described as low influence, not unskinned FAIL. Rigid node-assembled models are `not_applicable`. Regions group **all** bones of torso/head/arm/leg (split spines included).
-- `likeness`: aspect-preserving letterbox; multi-view refs; color MAE when a textured Blender render exists. Untextured silhouettes are not a full likeness score. Views listed as `held_out` were not used to accept a repair.
+- `deformation_rom`: anatomical character-space poses (knees flex back, elbows forward for T/A-pose, hips flex forward, shoulders raise up, twist about the limb). Stretch is joint-neighborhood + cross-section collapse (AABB volume is not the metric). `low_influence` bones (e.g. Mixamo LeftArm with few verts) are described as low influence, not unskinned FAIL. Rigid node-assembled models are `not_applicable`. Regions group **all** bones of torso/head/arm/leg (split spines included). When Blender is set, stdlib LBS ROM is skipped (UV-seam edges are not a real 10,000× stretch) and a local `--reference-model` comparison is **kept** after the Blender replace.
+- `likeness`: aspect-preserving letterbox; PNG or JPEG drawings (JPEG sniff, not the extension); opaque light paper is flood-filled from the border. Left/right cameras sit on the character's named side. Color MAE when a textured Blender render exists. Untextured silhouettes are not a full likeness score. Views listed as `held_out` were not used to accept a repair. If no view can be compared, `reason` lists each file's problem.
+- `motion_loop`: sampled at scene fps (every frame up to 36, then strided). Snap is heights/second vs the rest of the clip, not a raw jump vs 25% of height. In-place clips subtract mean foot velocity (treadmill) before judging slide. The motion MP4 is textured 512px at real speed.
 - `repair_kept`: a local mesh edit was kept only when the score improved **and** held-out likeness / topology did not drop. Unchanged files are copied byte-for-byte (`write_glb.mode = copy`).
 - `honesty.paid_api` must be `false`.
 - `artifacts.sheet`: only real panels (shaded/textured front/3-4/left/back, ROM poses that ran, before/after when a repair was kept, scores). No mislabeled depth as COMPARE.
-- `artifacts.combined_video` / `turntable` / `motion`: ffmpeg outputs, or `not_run` if ffmpeg is missing.
+- `artifacts.combined_video` / `turntable` / `motion`: ffmpeg outputs, or `not_run` if ffmpeg is missing. Motion is real-speed; turntable stays a short orbit.
+- Diagnostic sheet: elbow/twist/hip frames show the whole bent joint from outside, perpendicular to the bend; heatmaps are neighborhood edge-stretch (not whole-limb displacement); SILHOUETTE is a white-on-black matte; lighting is even (no shadows/cavity).
 
 ## Optional external reviewer
 

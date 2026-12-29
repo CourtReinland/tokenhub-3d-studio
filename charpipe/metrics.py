@@ -9,7 +9,16 @@ from .bones import BODY_REGIONS, LIMB_ROLES, map_bones
 from .glb import bind_world_matrices, node_world_matrices, posed_positions, signed_volume, skin_positions
 from .mesh_parts import deform_mesh, detect_length_unit
 from .math3d import closest_on_segment, rotation_axis_angle, transform_point, vec_len, vec_sub
-from .pngutil import color_mae, iou_masks, letterbox, read_png, resize_nearest, silhouette_mask
+from .pngutil import (
+    color_mae,
+    iou_masks,
+    crop_to_foreground,
+    letterbox,
+    letterbox_mask,
+    load_rgba,
+    resize_nearest,
+    silhouette_mask,
+)
 from .poses import anatomical_pose_overrides
 from .raster import raster_mesh
 
@@ -20,8 +29,8 @@ def _check(name, status, **kw):
     return d
 
 
-def not_run(name, reason):
-    return _check(name, "not_run", reason=reason, pass_=None)
+def not_run(name, reason, **kw):
+    return _check(name, "not_run", reason=reason, pass_=None, **kw)
 
 
 def not_applicable(name, reason):
@@ -268,30 +277,74 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
     loop_views = set(loop_views or list(ref_images.keys()))
     results = []
     for view, path in ref_images.items():
-        try:
-            png = read_png(path)
-        except Exception as e:
-            results.append({"view": view, "status": "not_run", "reason": f"could not read PNG: {e}"})
+        if not path or not os.path.isfile(path):
+            results.append({
+                "view": view, "status": "not_run",
+                "reason": f"file missing: {path!r}",
+            })
             continue
-        png = letterbox(png, size, size)
-        ref_mask = silhouette_mask(png)
-        cand_png = None
-        if render_pngs and view in render_pngs and os.path.isfile(render_pngs[view]):
-            try:
-                cand_png = letterbox(read_png(render_pngs[view]), size, size)
-            except Exception:
-                cand_png = None
-        if cand_png is not None:
-            cand_mask = silhouette_mask(cand_png)
-        else:
-            rast = raster_mesh(
-                positions, indices,
-                view=view if view in ("front", "back", "left", "right", "three_quarter") else "front",
-                size=size,
-            )
-            cand_mask = rast["mask"]
-            cand_png = {"width": size, "height": size, "pixels": rast["rgba"]}
+        try:
+            raw = load_rgba(path)
+        except Exception as e:
+            results.append({
+                "view": view, "status": "not_run",
+                "reason": str(e),
+            })
+            continue
+        ref_mask_raw = silhouette_mask(raw)
+        raw, ref_mask_raw = crop_to_foreground(raw, ref_mask_raw)
+        png = letterbox(raw, size, size)
+        ref_mask = letterbox_mask(ref_mask_raw, raw["width"], raw["height"], size, size)
+        n_fg = sum(1 for v in ref_mask if v > 127)
+        if n_fg < 8:
+            results.append({
+                "view": view, "status": "not_run",
+                "reason": (
+                    "Could not find a figure in this drawing "
+                    "(empty after background removal)."
+                ),
+            })
+            continue
+
+        def _candidate(vname):
+            cand_png = None
+            cand_mask = None
+            if render_pngs and vname in render_pngs and os.path.isfile(render_pngs[vname]):
+                try:
+                    cand_raw = load_rgba(render_pngs[vname])
+                    cand_mask = silhouette_mask(cand_raw)
+                    cand_raw, cand_mask = crop_to_foreground(cand_raw, cand_mask)
+                    cand_png = letterbox(cand_raw, size, size)
+                    cand_mask = letterbox_mask(
+                        cand_mask, cand_raw["width"], cand_raw["height"], size, size,
+                    )
+                except Exception:
+                    cand_png = None
+                    cand_mask = None
+            if cand_png is None:
+                rast_view = vname if vname in ("front", "back", "left", "right", "three_quarter") else "front"
+                rast = raster_mesh(positions, indices, view=rast_view, size=size)
+                cand_raw = {"width": size, "height": size, "mode": "RGBA", "pixels": rast["rgba"]}
+                cand_mask = rast["mask"]
+                cand_raw, cand_mask = crop_to_foreground(cand_raw, cand_mask)
+                cand_png = letterbox(cand_raw, size, size)
+                cand_mask = letterbox_mask(
+                    cand_mask, cand_raw["width"], cand_raw["height"], size, size,
+                )
+            return cand_png, cand_mask
+
+        cand_png, cand_mask = _candidate(view)
         iou = iou_masks(ref_mask, cand_mask)
+        paired_side = view
+        # Drawings labeled "left" are sometimes a facing-left (right-side) profile.
+        # Compare both character sides and keep the matching one.
+        if view in ("left", "right"):
+            alt = "right" if view == "left" else "left"
+            alt_png, alt_mask = _candidate(alt)
+            iou_alt = iou_masks(ref_mask, alt_mask)
+            if iou_alt > iou + 0.04:
+                cand_png, cand_mask, iou = alt_png, alt_mask, iou_alt
+                paired_side = alt
         mae = None
         if textured and cand_png is not None:
             mae = color_mae(png, cand_png, ref_mask, cand_mask)
@@ -306,10 +359,17 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
             "color_mae": None if mae is None else round(mae, 4),
             "held_out": held,
             "kind": kind,
+            "paired_side": paired_side,
         })
     ran = [r for r in results if r.get("status") in ("PASS", "FAIL")]
     if not ran:
-        return not_run("likeness", "No reference views could be compared.")
+        bits = [f"{r['view']}: {r.get('reason') or 'could not compare'}" for r in results]
+        return not_run(
+            "likeness",
+            "No reference views could be compared"
+            + (f" ({'; '.join(bits)})" if bits else ".")
+            + ". Need readable PNG or JPEG drawings of the character.",
+        )
     loop = [r for r in ran if not r.get("held_out")]
     held = [r for r in ran if r.get("held_out")]
     loop_iou = sum(r["silhouette_iou"] for r in loop) / len(loop) if loop else None
@@ -508,7 +568,9 @@ def _edge_ratios_near(rest, posed, indices, tagged):
         for u, v in ((a, b), (b, c), (c, a)):
             if not (flag[u] or flag[v]):
                 continue
-            r0 = vec_len(vec_sub(rest[v], rest[u])) or 1e-8
+            r0 = vec_len(vec_sub(rest[v], rest[u]))
+            if r0 < 1e-5:
+                continue
             r1 = vec_len(vec_sub(posed[v], posed[u]))
             if r1 <= 1e-12:
                 ratios.append(99.0)
@@ -517,7 +579,7 @@ def _edge_ratios_near(rest, posed, indices, tagged):
     return ratios
 
 
-def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
+def deformation_rom(mesh, bone_map=None, reference_mesh=None, *, skip_candidate=False) -> dict:
     body = deform_mesh(mesh)
     if not body.has_skin:
         return not_applicable(
@@ -527,6 +589,16 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
     if not body.nodes:
         return not_run("deformation_rom", "Model has no armature/skin; ROM skipped.")
     unit = detect_length_unit(body)
+    if skip_candidate:
+        ref_row = None
+        if reference_mesh is not None and (reference_mesh.has_skin or reference_mesh.skins):
+            ref_row = _reference_row(body, bone_map, reference_mesh)
+        return not_run(
+            "deformation_rom",
+            "Measured in Blender when CHARPIPE_BLENDER is set (stdlib LBS stretch on UV-split meshes is not used).",
+            reference=ref_row,
+            length_unit=unit,
+        )
     poses = _pose_overrides_for_rom(body, bone_map)
     if len(poses) <= 1:
         return not_run("deformation_rom", "Could not map elbow/knee/shoulder bones for ROM.")
@@ -588,32 +660,7 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         prev_pos = posed
 
     regions = _region_losses(body, bone_map, poses)
-    ref_row = None
-    if reference_mesh is not None and (reference_mesh.has_skin or reference_mesh.skins):
-        try:
-            ref_regions = _cached_reference_regions(reference_mesh)
-            compared = {}
-            for region, cand in regions.items():
-                ref = ref_regions.get(region) or {}
-                if cand.get("status") == "not_run" or ref.get("status") == "not_run":
-                    compared[region] = {"status": "not_run"}
-                    continue
-                compared[region] = {
-                    "candidate_p95_stretch": cand.get("p95_edge_stretch"),
-                    "reference_p95_stretch": ref.get("p95_edge_stretch"),
-                    "candidate_collapse": cand.get("cross_section_collapse"),
-                    "reference_collapse": ref.get("cross_section_collapse"),
-                    "delta_stretch": round((cand.get("p95_edge_stretch") or 1) - (ref.get("p95_edge_stretch") or 1), 4),
-                    "delta_collapse": round((cand.get("cross_section_collapse") or 0) - (ref.get("cross_section_collapse") or 0), 4),
-                }
-            ref_row = {
-                "mode": "per_region_not_bone_for_bone",
-                "cached": bool(ref_regions.get("_cached")),
-                "regions": compared,
-                "note": "Reference is a local yardstick only. FBX exports usually lose driven correctives.",
-            }
-        except Exception as e:
-            ref_row = {"status": "not_run", "reason": str(e)}
+    ref_row = _reference_row(body, bone_map, reference_mesh, regions)
 
     if not pose_moved and not stretch_measured:
         return not_run(
@@ -648,6 +695,39 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         poses=pose_rows,
         reference=ref_row,
     )
+
+
+def _reference_row(body, bone_map, reference_mesh, candidate_regions=None) -> dict:
+    """Per-region candidate vs known-good. Safe to attach after a Blender ROM replace."""
+    if reference_mesh is None or not (reference_mesh.has_skin or reference_mesh.skins):
+        return None
+    try:
+        ref_regions = _cached_reference_regions(reference_mesh)
+        compared = {}
+        cand_src = candidate_regions if candidate_regions is not None else {}
+        keys = set(cand_src) | {k for k in ref_regions if not str(k).startswith("_")}
+        for region in keys:
+            cand = cand_src.get(region) or {}
+            ref = ref_regions.get(region) or {}
+            if cand.get("status") == "not_run" or ref.get("status") == "not_run":
+                compared[region] = {"status": "not_run"}
+                continue
+            compared[region] = {
+                "candidate_p95_stretch": cand.get("p95_edge_stretch"),
+                "reference_p95_stretch": ref.get("p95_edge_stretch"),
+                "candidate_collapse": cand.get("cross_section_collapse"),
+                "reference_collapse": ref.get("cross_section_collapse"),
+                "delta_stretch": round((cand.get("p95_edge_stretch") or 1) - (ref.get("p95_edge_stretch") or 1), 4),
+                "delta_collapse": round((cand.get("cross_section_collapse") or 0) - (ref.get("cross_section_collapse") or 0), 4),
+            }
+        return {
+            "mode": "per_region_not_bone_for_bone",
+            "cached": bool(ref_regions.get("_cached")),
+            "regions": compared,
+            "note": "Reference is a local yardstick only. FBX exports usually lose driven correctives.",
+        }
+    except Exception as e:
+        return {"status": "not_run", "reason": str(e)}
 
 
 def _cached_reference_regions(reference_mesh) -> dict:

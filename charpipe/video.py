@@ -28,22 +28,32 @@ def encode_png_sequence(frames_dir, out_mp4, fps=12) -> dict:
     return {"status": "PASS", "path": str(out_mp4), "fps": fps}
 
 
-def encode_frame_dirs(tt_dir, mot_dir, out_dir, *, fps=8) -> dict:
-    """Encode already-rendered PNG sequences (Blender Workbench frames)."""
+def encode_frame_dirs(tt_dir, mot_dir, out_dir, *, fps=8, fps_turntable=None, fps_motion=None) -> dict:
+    """Encode already-rendered PNG sequences (Blender Workbench frames).
+
+    Motion uses the clip's scene fps (real speed). Turntable stays a short orbit.
+    """
     os.makedirs(out_dir, exist_ok=True)
+    tt_fps = fps_turntable if fps_turntable is not None else max(6, fps)
+    mot_fps = fps_motion if fps_motion is not None else fps
     tt = {"status": "not_run", "reason": "no turntable frames"}
     mot = {"status": "not_run", "reason": "no motion frames"}
     if tt_dir and os.path.isdir(tt_dir) and any(n.endswith(".png") for n in os.listdir(tt_dir)):
-        tt = encode_png_sequence(tt_dir, os.path.join(out_dir, "turntable.mp4"), fps=max(6, fps))
+        tt = encode_png_sequence(tt_dir, os.path.join(out_dir, "turntable.mp4"), fps=tt_fps)
     if mot_dir and os.path.isdir(mot_dir) and any(n.endswith(".png") for n in os.listdir(mot_dir)):
-        mot = encode_png_sequence(mot_dir, os.path.join(out_dir, "motion.mp4"), fps=fps)
+        mot = encode_png_sequence(mot_dir, os.path.join(out_dir, "motion.mp4"), fps=mot_fps)
     combined = {"status": "not_run", "reason": "need both clips"}
     ff = ffmpeg_bin()
     if tt.get("path") and mot.get("path") and ff:
         out = os.path.join(out_dir, "turntable_motion.mp4")
         r = subprocess.run(
             [ff, "-y", "-i", tt["path"], "-i", mot["path"],
-             "-filter_complex", "[0:v][1:v]hstack=inputs=2",
+             "-filter_complex",
+             "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
+             "pad=512:512:(ow-iw)/2:(oh-ih)/2[a];"
+             "[1:v]scale=512:512:force_original_aspect_ratio=decrease,"
+             "pad=512:512:(ow-iw)/2:(oh-ih)/2[b];"
+             "[a][b]hstack=inputs=2",
              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", out],
             capture_output=True, text=True,
         )
@@ -84,7 +94,12 @@ def turntable_and_motion(mesh, posed_sequence, out_dir, *, size=256, fps=10) -> 
         out = os.path.join(out_dir, "turntable_motion.mp4")
         r = subprocess.run(
             [ff, "-y", "-i", tt["path"], "-i", mot["path"],
-             "-filter_complex", "[0:v][1:v]hstack=inputs=2",
+             "-filter_complex",
+             "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
+             "pad=512:512:(ow-iw)/2:(oh-ih)/2[a];"
+             "[1:v]scale=512:512:force_original_aspect_ratio=decrease,"
+             "pad=512:512:(ow-iw)/2:(oh-ih)/2[b];"
+             "[a][b]hstack=inputs=2",
              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", out],
             capture_output=True, text=True,
         )

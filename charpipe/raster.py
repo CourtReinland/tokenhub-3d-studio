@@ -33,9 +33,10 @@ def project_setup(positions, view="front", size=256, margin=1.12):
         elif view == "back":
             u, v, d = -x, y, -z
         elif view == "left":
-            u, v, d = -z, y, x
-        elif view == "right":
+            # Character's left: camera on -X (Y-up Z-forward). Forward is screen-right.
             u, v, d = z, y, -x
+        elif view == "right":
+            u, v, d = -z, y, x
         elif view in ("three_quarter", "3/4", "tq"):
             u = x * cyaw + z * syaw
             v = y
