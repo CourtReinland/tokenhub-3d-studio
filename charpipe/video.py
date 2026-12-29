@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from .paths import ffmpeg_bin
+from .preview import PREVIEW_HEIGHT
 from .raster import raster_mesh, save_rgba
 
 
@@ -83,14 +84,17 @@ def _hstack_clips(ff, tt, mot, out) -> dict:
     cmd += [
         "-i", tt["path"], "-i", mot["path"],
         "-filter_complex",
-        "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
-        "pad=512:512:(ow-iw)/2:(oh-ih)/2[a];"
-        "[1:v]scale=512:512:force_original_aspect_ratio=decrease,"
-        "pad=512:512:(ow-iw)/2:(oh-ih)/2[b];"
+        f"[0:v]scale={PREVIEW_HEIGHT}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"pad={PREVIEW_HEIGHT}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2[a];"
+        f"[1:v]scale={PREVIEW_HEIGHT}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease,"
+        f"pad={PREVIEW_HEIGHT}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2[b];"
         "[a][b]hstack=inputs=2",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
         "-shortest",
     ]
+    mot_fps = mot.get("fps")
+    if mot_fps:
+        cmd += ["-r", str(mot_fps)]
     if mot_dur > 0:
         cmd += ["-t", f"{mot_dur:.3f}"]
     cmd.append(out)

@@ -219,8 +219,13 @@ def _setup_workbench(scene, mode="texture", size=256):
     scene.render.film_transparent = True
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
-    scene.render.resolution_x = int(size)
-    scene.render.resolution_y = int(size)
+    try:
+        w, h = size
+        scene.render.resolution_x = int(w)
+        scene.render.resolution_y = int(h)
+    except (TypeError, ValueError):
+        scene.render.resolution_x = int(size)
+        scene.render.resolution_y = int(size)
     scene.render.resolution_percentage = 100
     try:
         scene.render.dither_intensity = 0.0
@@ -228,7 +233,8 @@ def _setup_workbench(scene, mode="texture", size=256):
         pass
     sh = scene.display.shading
     # No harsh shadows/cavity. Grey + pose close-ups use STUDIO so form reads;
-    # textured rest/motion/turntable stay FLAT so lighting is even.
+    # textured rest panels stay FLAT so likeness lighting is even. Human-facing
+    # motion/turntable previews use STUDIO + texture on an opaque grey ground.
     sh.show_shadows = False
     sh.show_specular_highlight = False
     sh.show_cavity = False
@@ -257,6 +263,45 @@ def _setup_workbench(scene, mode="texture", size=256):
             sh.color_type = "TEXTURE"
         else:
             sh.color_type = "MATERIAL"
+    elif mode == "preview":
+        from charpipe.preview import PREVIEW_BG
+
+        sh.light = "STUDIO"
+        sh.show_specular_highlight = True
+        sh.show_shadows = False
+        try:
+            sh.studiolight_intensity = 1.15
+            sh.studiolight_rotate_z = 0.4
+        except Exception:
+            pass
+        if _has_image_textures():
+            sh.color_type = "TEXTURE"
+        else:
+            sh.color_type = "MATERIAL"
+        scene.render.film_transparent = False
+        try:
+            scene.view_settings.view_transform = "Standard"
+            scene.view_settings.look = "None"
+            scene.view_settings.exposure = 0.0
+        except Exception:
+            pass
+        try:
+            scene.render.image_settings.color_mode = "RGB"
+        except Exception:
+            pass
+        try:
+            scene.display.render_aa = "8"
+        except Exception:
+            pass
+        world = scene.world
+        if world is None:
+            world = bpy.data.worlds.new("charpipe_preview")
+            scene.world = world
+        try:
+            world.use_nodes = False
+        except Exception:
+            pass
+        world.color = tuple(PREVIEW_BG)
     else:
         sh.light = "FLAT"
         if mode == "texture" and _has_image_textures():
@@ -294,6 +339,51 @@ def _frame_ortho_camera(scene, cam_obj, pts, look_dir, up, target=None, pad=1.32
     span = max(max(us) - min(us), max(vs) - min(vs), 0.05) * float(pad)
     cam.ortho_scale = span
     scene.camera = cam_obj
+
+
+def _apply_ortho_camera(scene, cam_obj, look_dir, up, center, ortho_scale):
+    """Place a locked ortho camera (center + scale already planned)."""
+    look = Vector(look_dir).normalized()
+    upv = Vector(up).normalized()
+    center = Vector(center)
+    scale = max(float(ortho_scale), 0.05)
+    loc = center - look * (scale * 2.4)
+    _look_at(cam_obj, loc, center, upv)
+    cam = cam_obj.data
+    cam.type = "ORTHO"
+    cam.clip_start = 0.01
+    cam.clip_end = 10000.0
+    cam.ortho_scale = scale
+    scene.camera = cam_obj
+
+
+def _set_frame_float(scene, t):
+    from charpipe.preview import split_frame
+
+    whole, sub = split_frame(t)
+    scene.frame_set(whole, subframe=sub)
+
+
+def _sync_scene_animation(scene):
+    """Keep the imported clip's frame range (do not bake factory 1–250)."""
+    actions = list(bpy.data.actions)
+    if not actions:
+        return
+    a = actions[0]
+    try:
+        scene.frame_start = int(round(float(a.frame_range[0])))
+        scene.frame_end = int(round(float(a.frame_range[1])))
+    except Exception:
+        pass
+
+
+def _export_glb(path):
+    _sync_scene_animation(bpy.context.scene)
+    kwargs = dict(filepath=path, export_format="GLB", export_skins=True, export_animations=True)
+    try:
+        bpy.ops.export_scene.gltf(export_frame_range=True, **kwargs)
+    except TypeError:
+        bpy.ops.export_scene.gltf(**kwargs)
 
 
 def _render_png(path):
@@ -819,18 +909,15 @@ def analyze(job):
         scene_fps = float(scene.render.fps) / max(float(getattr(scene.render, "fps_base", 1.0) or 1.0), 1e-6)
         if scene_fps < 1.0:
             scene_fps = 24.0
-        span = max(0, fe - fs)
-        n_span = span + 1
-        # Real-speed: every frame when short; subsample long clips but keep dt.
-        max_renders = 36
-        if n_span <= max_renders:
-            frame_step = 1
-            sample_frames = list(range(fs, fe + 1))
-        else:
-            frame_step = max(1, math.ceil(n_span / max_renders))
-            sample_frames = list(range(fs, fe + 1, frame_step))
-            if sample_frames[-1] != fe:
-                sample_frames.append(fe)
+        from charpipe.preview import (
+            PREVIEW_HEIGHT,
+            camera_plan,
+            follow_center,
+            metric_sample_frames,
+            preview_times,
+        )
+
+        sample_frames, frame_step = metric_sample_frames(fs, fe)
         sample_n = len(sample_frames)
         if sample_n >= 4:
             from charpipe.motion_metrics import score_clip
@@ -856,18 +943,38 @@ def analyze(job):
             scored["frame_end"] = fe
             scored["frame_step"] = frame_step
             result["motion"] = scored
-            encode_fps = scene_fps / frame_step
-            result["motion_fps"] = encode_fps
-            # Front 3/4 textured, 512px — clear and cheap for ≤36 frames.
+            look = rest_view_look(frame, "three_quarter")
+            prev = preview_times(
+                fs, fe, scene_fps,
+                first_pts=frames[0], last_pts=frames[-1], height=height,
+            )
+            plan = camera_plan(
+                frames, look, frame["up"],
+                in_place=bool(scored.get("in_place", True)),
+            )
+            result["motion_fps"] = prev["fps"]
+            result["motion_preview"] = {
+                "fps": prev["fps"],
+                "n": prev["n"],
+                "cyclic": prev["cyclic"],
+                "size": PREVIEW_HEIGHT,
+                "exclusive_end": prev["exclusive_end"],
+                "follow": plan["follow"],
+            }
             mot_dir = os.path.join(out_dir, "motion_frames")
             os.makedirs(mot_dir, exist_ok=True)
-            look = rest_view_look(frame, "three_quarter")
-            for i, f in enumerate(sample_frames):
-                scene.frame_set(int(f))
+            _setup_workbench(scene, "preview", size=PREVIEW_HEIGHT)
+            for i, t in enumerate(prev["times"]):
+                _set_frame_float(scene, t)
                 bpy.context.view_layer.update()
-                pts = frames[i]
-                _setup_workbench(scene, "texture", size=512)
-                _frame_ortho_camera(scene, cam_obj, pts, look, frame["up"], pad=1.12)
+                if plan["follow"]:
+                    pts = _evaluated_positions(meshes)
+                    center = follow_center(pts)
+                else:
+                    center = plan["center"]
+                _apply_ortho_camera(
+                    scene, cam_obj, look, frame["up"], center, plan["ortho_scale"],
+                )
                 _render_png(os.path.join(mot_dir, f"frame_{i:04d}.png"))
             result["motion_frames_dir"] = mot_dir
         else:
@@ -883,21 +990,42 @@ def analyze(job):
             "pass_": None,
         }
 
-    # Turntable of rest
+    # Turntable of rest — locked camera, same lit preview shading as motion.
+    from charpipe.preview import PREVIEW_HEIGHT, camera_plan
+
     tt_dir = os.path.join(out_dir, "turntable_frames")
     os.makedirs(tt_dir, exist_ok=True)
-    _reset_pose(arm) if arm else None
+    if arm:
+        if arm.animation_data:
+            arm.animation_data.action = None
+        _reset_pose(arm)
     bpy.context.view_layer.update()
     rest_pts = _evaluated_positions(meshes)
     yaw_fwd = Vector(frame["forward"])
     yaw_side = Vector(frame["side"])
-    for i, ang in enumerate((0.0, 32.0, 90.0, 180.0, 270.0, 328.0)):
+    tt_angles = tuple(i * 30.0 for i in range(12))
+    tt_looks = []
+    for ang in tt_angles:
         rad = math.radians(ang)
-        look = (yaw_fwd * math.cos(rad) + yaw_side * math.sin(rad)).normalized()
-        _setup_workbench(scene, "texture")
-        _frame_ortho_camera(scene, cam_obj, rest_pts, tuple(look), frame["up"])
+        tt_looks.append((yaw_fwd * math.cos(rad) + yaw_side * math.sin(rad)).normalized())
+    # One ortho_scale for every yaw so the figure does not resize as it turns.
+    scales = []
+    for look in tt_looks:
+        plan = camera_plan([rest_pts], tuple(look), frame["up"], in_place=True, pad=1.28)
+        scales.append(plan["ortho_scale"])
+    tt_scale = max(scales)
+    mn, mx = _bbox(rest_pts)
+    tt_center = (
+        (mn[0] + mx[0]) * 0.5,
+        (mn[1] + mx[1]) * 0.5,
+        (mn[2] + mx[2]) * 0.5,
+    )
+    _setup_workbench(scene, "preview", size=PREVIEW_HEIGHT)
+    for i, look in enumerate(tt_looks):
+        _apply_ortho_camera(scene, cam_obj, tuple(look), frame["up"], tt_center, tt_scale)
         _render_png(os.path.join(tt_dir, f"frame_{i:04d}.png"))
     result["turntable_frames_dir"] = tt_dir
+    result["turntable_fps"] = 12
     return result
 
 
@@ -912,7 +1040,7 @@ def main():
             out = analyze(job)
         elif op == "import_glb":
             _import(job["src"])
-            bpy.ops.export_scene.gltf(filepath=job["dest"], export_format="GLB", export_skins=True, export_animations=True)
+            _export_glb(job["dest"])
             out = {"ok": True, "dest": job["dest"]}
         else:
             out = {"ok": False, "error": f"unknown op {op}"}

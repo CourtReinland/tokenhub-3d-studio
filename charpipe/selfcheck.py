@@ -258,7 +258,18 @@ def run_selfcheck(
     if b:
         from .blender_backend import analyze_character
         blend_dir = os.path.join(out_dir, "blender")
-        blend = analyze_character(repaired_path, blend_dir, timeout=600)
+        # When the GLB is a byte copy, import the original FBX/Blend so a
+        # 60 fps clip is not resampled to the factory 24 fps scene.
+        blend_src = repaired_path
+        orig = loaded.get("path")
+        if (
+            write_info.get("mode") == "copy"
+            and orig
+            and os.path.splitext(orig)[1].lower() in (".fbx", ".blend")
+            and os.path.isfile(orig)
+        ):
+            blend_src = orig
+        blend = analyze_character(blend_src, blend_dir, timeout=1200)
         if blend.get("ok"):
             renderer = "blender_workbench"
             final_eval["checks"] = _merge_blender_checks(
@@ -273,7 +284,7 @@ def run_selfcheck(
                 blend.get("turntable_frames_dir"),
                 blend.get("motion_frames_dir"),
                 out_dir,
-                fps_turntable=8,
+                fps_turntable=blend.get("turntable_fps") or 8,
                 fps_motion=blend.get("motion_fps") or 24,
             )
         else:
@@ -342,6 +353,7 @@ def run_selfcheck(
             "blender_panels": (blend or {}).get("panels") if blend and blend.get("ok") else None,
         },
         "video": video,
+        "motion_preview": (blend or {}).get("motion_preview") if blend else None,
         "reviewer": reviewer,
         "honesty": {
             "paid_api": False,

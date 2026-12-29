@@ -47,8 +47,26 @@ def _import(path):
         raise RuntimeError(f"unsupported import {ext}")
 
 
+def _sync_scene_animation(scene):
+    """Keep the imported clip's frame range (do not bake factory 1–250 @ 24fps)."""
+    actions = list(bpy.data.actions)
+    if not actions:
+        return
+    a = actions[0]
+    try:
+        scene.frame_start = int(round(float(a.frame_range[0])))
+        scene.frame_end = int(round(float(a.frame_range[1])))
+    except Exception:
+        pass
+
+
 def _export_glb(path):
-    bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", export_skins=True, export_animations=True)
+    _sync_scene_animation(bpy.context.scene)
+    kwargs = dict(filepath=path, export_format="GLB", export_skins=True, export_animations=True)
+    try:
+        bpy.ops.export_scene.gltf(export_frame_range=True, **kwargs)
+    except TypeError:
+        bpy.ops.export_scene.gltf(**kwargs)
 
 
 def main():

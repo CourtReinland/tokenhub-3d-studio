@@ -358,6 +358,14 @@ class LikenessAlignmentAndVerdict(unittest.TestCase):
 
 
 class MotionClipLoop(unittest.TestCase):
+    def test_hstack_pads_to_preview_height(self):
+        from charpipe.preview import PREVIEW_HEIGHT
+        with open(os.path.join(ROOT, "charpipe", "video.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertEqual(PREVIEW_HEIGHT, 640)
+        self.assertIn("PREVIEW_HEIGHT", src)
+        self.assertIn("scale={PREVIEW_HEIGHT}:{PREVIEW_HEIGHT}", src)
+
     def test_loop_extra_plays_targets_three_to_four_seconds(self):
         extra = loop_extra_plays(18, 24.0)
         duration = 18 * (extra + 1) / 24.0
@@ -397,6 +405,30 @@ class MotionClipLoop(unittest.TestCase):
             self.assertEqual(r["combined"]["status"], "PASS", r)
             self.assertGreaterEqual(r["motion"].get("duration_sec") or 0, 3.0)
             self.assertLessEqual(r["combined"].get("duration_sec") or 99, 4.5)
+
+    def test_combined_hstack_keeps_motion_fps(self):
+        from charpipe.video import encode_frame_dirs
+        ff = ffmpeg_bin()
+        if not ff:
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as td:
+            tt = os.path.join(td, "tt")
+            mot = os.path.join(td, "mot")
+            os.makedirs(tt)
+            os.makedirs(mot)
+            for i in range(6):
+                _blob_png(os.path.join(tt, f"frame_{i:04d}.png"), w=64, h=64)
+            for i in range(12):
+                _blob_png(os.path.join(mot, f"frame_{i:04d}.png"), w=64, h=64)
+            out = os.path.join(td, "out")
+            r = encode_frame_dirs(tt, mot, out, fps_turntable=12, fps_motion=60)
+            self.assertEqual(r["combined"]["status"], "PASS", r)
+            probe = subprocess.run(
+                [ff, "-i", r["combined"]["path"]],
+                capture_output=True, text=True,
+            )
+            err = probe.stderr or ""
+            self.assertTrue("60 fps" in err or "60 tbr" in err, err[-400:])
 
 
 class MergeKeepsReference(unittest.TestCase):
