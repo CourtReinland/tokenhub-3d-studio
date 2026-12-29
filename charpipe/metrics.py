@@ -10,14 +10,17 @@ from .glb import bind_world_matrices, node_world_matrices, posed_positions, sign
 from .mesh_parts import deform_mesh, detect_length_unit
 from .math3d import closest_on_segment, rotation_axis_angle, transform_point, vec_len, vec_sub
 from .pngutil import (
+    align_silhouettes,
     color_mae,
-    iou_masks,
     crop_to_foreground,
+    iou_masks,
     letterbox,
     letterbox_mask,
     load_rgba,
+    mismatch_overlay,
     resize_nearest,
     silhouette_mask,
+    write_likeness_overlay,
 )
 from .poses import anatomical_pose_overrides
 from .raster import raster_mesh
@@ -265,17 +268,67 @@ def weight_quality(mesh) -> dict:
     )
 
 
-def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_views=None, *, render_pngs=None, textured=False) -> dict:
+def _load_candidate_view(positions, indices, render_pngs, vname, size):
+    """Cropped (not yet aligned) candidate PNG + mask for a named view."""
+    if render_pngs and vname in render_pngs and os.path.isfile(render_pngs[vname]):
+        try:
+            cand_raw = load_rgba(render_pngs[vname])
+            cand_mask = silhouette_mask(cand_raw)
+            return crop_to_foreground(cand_raw, cand_mask)
+        except Exception:
+            pass
+    rast_view = vname if vname in ("front", "back", "left", "right", "three_quarter") else "front"
+    rast = raster_mesh(positions, indices, view=rast_view, size=size)
+    cand_raw = {"width": size, "height": size, "mode": "RGBA", "pixels": rast["rgba"]}
+    return crop_to_foreground(cand_raw, rast["mask"])
+
+
+def _view_verdict(view, iou, mae=None):
+    """Per-view status. Side drawings with perspective can WARN instead of FAIL."""
+    if mae is not None and mae >= 0.22:
+        return "FAIL", False
+    if iou >= 0.55:
+        return "PASS", True
+    if view in ("left", "right") and iou >= 0.38:
+        return "WARN", True
+    return "FAIL", False
+
+
+def _likeness_overall(ran):
+    """One weak side view is WARN for the model; a bad front/back or a
+    clearly different silhouette still FAILs."""
+    primary_fail = [r for r in ran if r["view"] not in ("left", "right") and r["status"] == "FAIL"]
+    side_fail = [r for r in ran if r["view"] in ("left", "right") and r["status"] == "FAIL"]
+    n_pass = sum(1 for r in ran if r["status"] == "PASS")
+    n_warn = sum(1 for r in ran if r["status"] == "WARN")
+    if primary_fail:
+        return "FAIL", False
+    # A side below 0.30 is a different character, not perspective.
+    if any((r.get("silhouette_iou") or 0) < 0.30 for r in side_fail):
+        return "FAIL", False
+    if side_fail and n_pass >= 1 and len(side_fail) <= 1:
+        return "WARN", True
+    if not side_fail and not primary_fail and n_warn:
+        return "WARN", True
+    if all(r.get("pass_") for r in ran):
+        return "PASS", True
+    return "FAIL", False
+
+
+def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_views=None, *,
+                       render_pngs=None, textured=False, overlay_path=None) -> dict:
     """ref_images: {view_name: png_path}. Views not in loop_views are held-out.
 
-    Framing is letterboxed (aspect preserved). When both sides are textured,
+    Silhouettes are height-normalized and torso-centered, then a small shift
+    (and x-scale on side views) maximizes IoU. When both sides are textured,
     a mean-abs RGB error is reported; untextured silhouettes are never a
-    full likeness score.
+    full likeness score. One weak side view is WARN, not a model FAIL.
     """
     if not ref_images:
         return not_run("likeness", "No reference images provided.")
     loop_views = set(loop_views or list(ref_images.keys()))
     results = []
+    overlay_rows = []
     for view, path in ref_images.items():
         if not path or not os.path.isfile(path):
             results.append({
@@ -293,9 +346,7 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
             continue
         ref_mask_raw = silhouette_mask(raw)
         raw, ref_mask_raw = crop_to_foreground(raw, ref_mask_raw)
-        png = letterbox(raw, size, size)
-        ref_mask = letterbox_mask(ref_mask_raw, raw["width"], raw["height"], size, size)
-        n_fg = sum(1 for v in ref_mask if v > 127)
+        n_fg = sum(1 for v in ref_mask_raw if v > 127)
         if n_fg < 8:
             results.append({
                 "view": view, "status": "not_run",
@@ -306,62 +357,51 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
             })
             continue
 
-        def _candidate(vname):
-            cand_png = None
-            cand_mask = None
-            if render_pngs and vname in render_pngs and os.path.isfile(render_pngs[vname]):
-                try:
-                    cand_raw = load_rgba(render_pngs[vname])
-                    cand_mask = silhouette_mask(cand_raw)
-                    cand_raw, cand_mask = crop_to_foreground(cand_raw, cand_mask)
-                    cand_png = letterbox(cand_raw, size, size)
-                    cand_mask = letterbox_mask(
-                        cand_mask, cand_raw["width"], cand_raw["height"], size, size,
-                    )
-                except Exception:
-                    cand_png = None
-                    cand_mask = None
-            if cand_png is None:
-                rast_view = vname if vname in ("front", "back", "left", "right", "three_quarter") else "front"
-                rast = raster_mesh(positions, indices, view=rast_view, size=size)
-                cand_raw = {"width": size, "height": size, "mode": "RGBA", "pixels": rast["rgba"]}
-                cand_mask = rast["mask"]
-                cand_raw, cand_mask = crop_to_foreground(cand_raw, cand_mask)
-                cand_png = letterbox(cand_raw, size, size)
-                cand_mask = letterbox_mask(
-                    cand_mask, cand_raw["width"], cand_raw["height"], size, size,
-                )
-            return cand_png, cand_mask
-
-        cand_png, cand_mask = _candidate(view)
-        iou = iou_masks(ref_mask, cand_mask)
+        side = view in ("left", "right")
+        cand_raw, cand_mask_raw = _load_candidate_view(positions, indices, render_pngs, view, size)
+        png, ref_mask, cand_png, cand_mask, iou, meta = align_silhouettes(
+            raw, ref_mask_raw, cand_raw, cand_mask_raw, size, side_view=side,
+        )
         paired_side = view
         # Drawings labeled "left" are sometimes a facing-left (right-side) profile.
         # Compare both character sides and keep the matching one.
-        if view in ("left", "right"):
+        if side:
             alt = "right" if view == "left" else "left"
-            alt_png, alt_mask = _candidate(alt)
-            iou_alt = iou_masks(ref_mask, alt_mask)
+            alt_raw, alt_mask_raw = _load_candidate_view(positions, indices, render_pngs, alt, size)
+            alt_png, alt_ref, alt_cand_png, alt_cand, iou_alt, alt_meta = align_silhouettes(
+                raw, ref_mask_raw, alt_raw, alt_mask_raw, size, side_view=True,
+            )
             if iou_alt > iou + 0.04:
-                cand_png, cand_mask, iou = alt_png, alt_mask, iou_alt
+                png, ref_mask, cand_png, cand_mask, iou, meta = (
+                    alt_png, alt_ref, alt_cand_png, alt_cand, iou_alt, alt_meta,
+                )
                 paired_side = alt
         mae = None
         if textured and cand_png is not None:
             mae = color_mae(png, cand_png, ref_mask, cand_mask)
         held = view not in loop_views
-        ok = iou >= 0.55 and (mae is None or mae < 0.22)
+        status, ok = _view_verdict(view, iou, mae)
         kind = "silhouette+color" if mae is not None else "silhouette_only"
         results.append({
             "view": view,
-            "status": "PASS" if ok else "FAIL",
+            "status": status,
             "pass_": ok,
             "silhouette_iou": round(iou, 4),
             "color_mae": None if mae is None else round(mae, 4),
             "held_out": held,
             "kind": kind,
             "paired_side": paired_side,
+            "align": meta,
         })
-    ran = [r for r in results if r.get("status") in ("PASS", "FAIL")]
+        overlay_rows.append({
+            "view": view,
+            "status": status,
+            "iou": iou,
+            "ref_pixels": png["pixels"],
+            "cand_pixels": cand_png["pixels"] if cand_png else None,
+            "overlay_pixels": mismatch_overlay(ref_mask, cand_mask, size),
+        })
+    ran = [r for r in results if r.get("status") in ("PASS", "FAIL", "WARN")]
     if not ran:
         bits = [f"{r['view']}: {r.get('reason') or 'could not compare'}" for r in results]
         return not_run(
@@ -374,20 +414,39 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
     held = [r for r in ran if r.get("held_out")]
     loop_iou = sum(r["silhouette_iou"] for r in loop) / len(loop) if loop else None
     held_iou = sum(r["silhouette_iou"] for r in held) / len(held) if held else None
-    ok = all(r["pass_"] for r in ran)
-    return _check(
+    status, ok = _likeness_overall(ran)
+    overlay = None
+    if overlay_path and overlay_rows:
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(overlay_path)) or ".", exist_ok=True)
+            overlay = write_likeness_overlay(overlay_path, overlay_rows, size=size)
+        except Exception as e:
+            overlay = None
+            overlay_error = str(e)
+        else:
+            overlay_error = None
+    else:
+        overlay_error = None
+    note = (
+        "Height-normalized, torso-centered silhouettes; small shift search "
+        "(x-scale on side views). One weak side view is WARN, not a model fail. "
+        "Color MAE is only scored when a textured render exists; untextured "
+        "silhouettes are not a full likeness score."
+    )
+    out = _check(
         "likeness",
-        "PASS" if ok else "FAIL",
+        status,
         pass_=ok,
         loop_mean_iou=loop_iou,
         held_out_mean_iou=held_iou,
         views=results,
-        note=(
-            "Aspect-preserving letterbox. Color MAE is only scored when a textured "
-            "render exists; untextured silhouettes are not a full likeness score."
-        ),
+        note=note,
         textured=bool(textured),
+        overlay=overlay,
     )
+    if overlay_error:
+        out["overlay_error"] = overlay_error
+    return out
 
 
 def _pose_overrides_for_rom(mesh, bone_map):

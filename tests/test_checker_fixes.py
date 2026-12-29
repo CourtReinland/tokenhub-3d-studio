@@ -12,13 +12,27 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from charpipe.humanoid import make_humanoid
-from charpipe.metrics import deformation_rom, likeness_vs_images
+from charpipe.metrics import (
+    _likeness_overall,
+    _view_verdict,
+    deformation_rom,
+    likeness_vs_images,
+    overall_score,
+)
 from charpipe.motion_metrics import score_clip
-from charpipe.pngutil import load_rgba, silhouette_mask, sniff_image, write_rgba
+from charpipe.pngutil import (
+    align_silhouettes,
+    crop_to_foreground,
+    load_rgba,
+    silhouette_mask,
+    sniff_image,
+    write_rgba,
+)
 from charpipe.poses import rest_view_look
-from charpipe.raster import project_setup
+from charpipe.raster import project_setup, raster_mesh
 from charpipe.selfcheck import _merge_blender_checks, evaluate
 from charpipe.paths import ffmpeg_bin
+from charpipe.video import encode_png_sequence, loop_extra_plays
 
 
 def _tpose_frame(n=40, height=1.7, foot_z=0.0, extra=None):
@@ -55,6 +69,8 @@ def _inplace_run(n_frames, *, height=1.7, fps=30.0, snap_at=None, scale=1.0):
 def _blob_png(path, w=96, h=96, box=(28, 12, 68, 84), bg=(236, 232, 224, 255), fg=(32, 30, 28, 255)):
     px = bytearray(bytes(bg) * (w * h))
     x0, y0, x1, y1 = box
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(w, x1), min(h, y1)
     for y in range(y0, y1):
         for x in range(x0, x1):
             i = (y * w + x) * 4
@@ -178,6 +194,209 @@ class LeftRightPairing(unittest.TestCase):
         d_right_of_right = to_right((1.0, 0.0, 0.0))[2]
         self.assertGreater(d_left_of_left, d_right_of_left)
         self.assertGreater(d_right_of_right, d_left_of_right)
+
+
+def _cream_tpose_png(path, w=120, h=160, *, offset=(0, 0), extra_arm=False):
+    """Light-grey paper + cream cardigan T-pose (the live-drawing leak case)."""
+    paper = (211, 211, 211, 255)
+    cardigan = (197, 165, 140, 255)
+    shirt = (219, 190, 170, 255)
+    hair = (80, 50, 35, 255)
+    pants = (60, 58, 70, 255)
+    px = bytearray(bytes(paper) * (w * h))
+    ox, oy = offset
+
+    def fill(x0, y0, x1, y1, col):
+        for y in range(max(0, y0 + oy), min(h, y1 + oy)):
+            for x in range(max(0, x0 + ox), min(w, x1 + ox)):
+                i = (y * w + x) * 4
+                px[i : i + 4] = bytes(col)
+
+    fill(52, 12, 68, 32, hair)          # head
+    fill(48, 32, 72, 90, cardigan)      # cardigan body
+    fill(54, 38, 66, 78, shirt)         # shirt placket
+    fill(8, 40, 48, 52, cardigan)       # left arm
+    fill(72, 40, 112, 52, cardigan)     # right arm
+    if extra_arm:
+        fill(4, 28, 28, 70, cardigan)   # arm toward camera
+    fill(50, 90, 60, 148, pants)
+    fill(62, 90, 72, 148, pants)
+    write_rgba(path, w, h, bytes(px))
+    return path
+
+
+def _raster_as_drawing(path, mesh, view="front", size=96, paper=(211, 211, 211, 255),
+                       ink=(40, 36, 32, 255)):
+    rast = raster_mesh(mesh.positions, mesh.indices, view=view, size=size)
+    px = bytearray(bytes(paper) * (size * size))
+    for i, m in enumerate(rast["mask"]):
+        if m:
+            px[i * 4 : i * 4 + 4] = bytes(ink)
+    write_rgba(path, size, size, bytes(px))
+    return path
+
+
+class PaleClothingMask(unittest.TestCase):
+    def test_cream_cardigan_is_not_eaten_as_paper(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "front.png")
+            _cream_tpose_png(p)
+            png = load_rgba(p)
+            mask = silhouette_mask(png)
+            w, h = png["width"], png["height"]
+            # Sample the cardigan body (not the paper, not the shirt hole).
+            ix, iy = 50, 50
+            self.assertGreater(mask[iy * w + ix], 127, "cardigan body should be foreground")
+            n_fg = sum(1 for v in mask if v > 127)
+            self.assertGreater(n_fg, 0.08 * w * h)
+            self.assertLess(n_fg, 0.55 * w * h)
+
+
+class LikenessAlignmentAndVerdict(unittest.TestCase):
+    def test_offset_silhouette_still_scores_high(self):
+        mesh = make_humanoid(broken=False)
+        with tempfile.TemporaryDirectory() as td:
+            a = os.path.join(td, "a.png")
+            b = os.path.join(td, "b.png")
+            _cream_tpose_png(a)
+            _cream_tpose_png(b, offset=(14, 10))
+            pa, pb = load_rgba(a), load_rgba(b)
+            ma, mb = silhouette_mask(pa), silhouette_mask(pb)
+            pa, ma = crop_to_foreground(pa, ma)
+            pb, mb = crop_to_foreground(pb, mb)
+            _, _, _, _, iou, meta = align_silhouettes(pa, ma, pb, mb, 128)
+            self.assertGreater(iou, 0.85, (iou, meta))
+
+    def test_one_weak_side_is_warn_not_fail(self):
+        mesh = make_humanoid(broken=False)
+        with tempfile.TemporaryDirectory() as td:
+            front = os.path.join(td, "front.png")
+            left = os.path.join(td, "left.png")
+            overlay = os.path.join(td, "overlay.png")
+            _raster_as_drawing(front, mesh, "front")
+            # Perspective-ish side: same cream T-pose with an extra arm blob.
+            _cream_tpose_png(left, extra_arm=True)
+            out = likeness_vs_images(
+                mesh.positions, mesh.indices,
+                {"front": front, "left": left},
+                overlay_path=overlay,
+            )
+            views = {r["view"]: r for r in out.get("views") or []}
+            self.assertGreater(views["front"]["silhouette_iou"], 0.55, views)
+            # Side may WARN or PASS; it must not drag a matching front into FAIL.
+            self.assertIn(out["status"], ("PASS", "WARN"), out)
+            self.assertTrue(out.get("pass_"), out)
+            self.assertTrue(os.path.isfile(overlay))
+            self.assertEqual(sniff_image(overlay), "png")
+
+    def test_different_character_scores_worse(self):
+        mesh = make_humanoid(broken=False)
+        with tempfile.TemporaryDirectory() as td:
+            match = os.path.join(td, "front.png")
+            blob = os.path.join(td, "blob.png")
+            _raster_as_drawing(match, mesh, "front")
+            _blob_png(blob, w=96, h=96, box=(8, 8, 88, 88))
+            same = likeness_vs_images(mesh.positions, mesh.indices, {"front": match})
+            other = likeness_vs_images(mesh.positions, mesh.indices, {"front": blob})
+            same_iou = same["views"][0]["silhouette_iou"]
+            other_iou = other["views"][0]["silhouette_iou"]
+            self.assertGreater(same_iou, other_iou + 0.15, (same_iou, other_iou))
+            self.assertEqual(other["status"], "FAIL", other)
+
+    def test_wrong_model_front_vs_side_is_worse_than_matched_front(self):
+        mesh = make_humanoid(broken=False)
+        with tempfile.TemporaryDirectory() as td:
+            front = os.path.join(td, "front.png")
+            _raster_as_drawing(front, mesh, "front")
+            matched = likeness_vs_images(mesh.positions, mesh.indices, {"front": front})
+            # Score the front drawing against a left-profile raster of the same mesh.
+            swapped = likeness_vs_images(
+                mesh.positions, mesh.indices, {"left": front},
+            )
+            m_iou = matched["views"][0]["silhouette_iou"]
+            s_iou = swapped["views"][0]["silhouette_iou"]
+            self.assertGreater(m_iou, s_iou + 0.08, (m_iou, s_iou, swapped))
+
+    def test_view_verdict_and_overall_helpers(self):
+        self.assertEqual(_view_verdict("front", 0.57)[0], "PASS")
+        self.assertEqual(_view_verdict("left", 0.41)[0], "WARN")
+        self.assertEqual(_view_verdict("left", 0.20)[0], "FAIL")
+        self.assertEqual(_view_verdict("front", 0.40)[0], "FAIL")
+        ran = [
+            {"view": "front", "status": "PASS", "pass_": True, "silhouette_iou": 0.72},
+            {"view": "back", "status": "PASS", "pass_": True, "silhouette_iou": 0.80},
+            {"view": "left", "status": "FAIL", "pass_": False, "silhouette_iou": 0.37},
+        ]
+        st, ok = _likeness_overall(ran)
+        self.assertEqual(st, "WARN")
+        self.assertTrue(ok)
+        bad = [
+            {"view": "front", "status": "FAIL", "pass_": False, "silhouette_iou": 0.20},
+            {"view": "left", "status": "PASS", "pass_": True, "silhouette_iou": 0.70},
+        ]
+        st, ok = _likeness_overall(bad)
+        self.assertEqual(st, "FAIL")
+        self.assertFalse(ok)
+
+    def test_overall_score_warn_does_not_fail_the_model(self):
+        checks = [
+            {"name": "mesh_topology", "status": "PASS", "pass_": True},
+            {"name": "skeleton_quality", "status": "PASS", "pass_": True},
+            {"name": "tube_limbs", "status": "PASS", "pass_": True},
+            {"name": "skin_weights", "status": "PASS", "pass_": True},
+            {
+                "name": "likeness", "status": "WARN", "pass_": True,
+                "loop_mean_iou": 0.68,
+            },
+            {"name": "deformation_rom", "status": "PASS", "pass_": True, "worst_volume_loss": 0.02},
+            {"name": "motion_loop", "status": "PASS", "pass_": True},
+        ]
+        sc = overall_score(checks)
+        self.assertNotEqual(sc["status"], "FAIL", sc)
+        self.assertIn("likeness", sc.get("warned_checks") or [])
+        self.assertNotIn("likeness", sc.get("failed_checks") or [])
+
+
+class MotionClipLoop(unittest.TestCase):
+    def test_loop_extra_plays_targets_three_to_four_seconds(self):
+        extra = loop_extra_plays(18, 24.0)
+        duration = 18 * (extra + 1) / 24.0
+        self.assertGreaterEqual(duration, 3.0)
+        self.assertLessEqual(duration, 4.2)
+
+    def test_encode_loops_short_clip_without_new_frames(self):
+        ff = ffmpeg_bin()
+        if not ff:
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as td:
+            for i in range(6):
+                _blob_png(os.path.join(td, f"frame_{i:04d}.png"), w=64, h=64)
+            out = os.path.join(td, "loop.mp4")
+            r = encode_png_sequence(td, out, fps=8, loop_seconds=3.5)
+            self.assertEqual(r.get("status"), "PASS", r)
+            self.assertGreaterEqual(r.get("duration_sec") or 0, 3.0)
+            self.assertGreaterEqual(r.get("loop_plays") or 1, 4)
+
+    def test_combined_hstack_matches_motion_duration(self):
+        from charpipe.video import encode_frame_dirs
+        ff = ffmpeg_bin()
+        if not ff:
+            self.skipTest("ffmpeg required")
+        with tempfile.TemporaryDirectory() as td:
+            tt = os.path.join(td, "tt")
+            mot = os.path.join(td, "mot")
+            os.makedirs(tt)
+            os.makedirs(mot)
+            for i in range(6):
+                _blob_png(os.path.join(tt, f"frame_{i:04d}.png"), w=64, h=64)
+            for i in range(8):
+                _blob_png(os.path.join(mot, f"frame_{i:04d}.png"), w=64, h=64)
+            out = os.path.join(td, "out")
+            r = encode_frame_dirs(tt, mot, out, fps_turntable=8, fps_motion=8)
+            self.assertEqual(r["motion"]["status"], "PASS", r)
+            self.assertEqual(r["combined"]["status"], "PASS", r)
+            self.assertGreaterEqual(r["motion"].get("duration_sec") or 0, 3.0)
+            self.assertLessEqual(r["combined"].get("duration_sec") or 99, 4.5)
 
 
 class MergeKeepsReference(unittest.TestCase):

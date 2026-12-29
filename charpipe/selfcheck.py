@@ -56,7 +56,7 @@ def _load_model(path, cache_dir=None) -> dict:
 
 
 def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_out=None,
-             skip_rom=False, skip_pose_frames=False):
+             skip_rom=False, skip_pose_frames=False, overlay_path=None):
     held_out = held_out or ("back", "three_quarter")
     loop_views = None
     if ref_images:
@@ -67,7 +67,10 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
         skeleton_quality(mesh, bone_map),
         limb_thickness(mesh, bone_map),
         weight_quality(mesh),
-        likeness_vs_images(rest, mesh.indices, ref_images or {}, loop_views=loop_views),
+        likeness_vs_images(
+            rest, mesh.indices, ref_images or {}, loop_views=loop_views,
+            overlay_path=overlay_path,
+        ),
         deformation_rom(mesh, bone_map, reference_mesh, skip_candidate=skip_rom),
     ]
     from .metrics import _pose_overrides_for_rom
@@ -145,6 +148,7 @@ def run_selfcheck(
     t0 = time.time()
     out_dir = os.path.abspath(os.path.expanduser(out_dir))
     os.makedirs(out_dir, exist_ok=True)
+    overlay_path = os.path.join(out_dir, "likeness_overlay.png") if ref_images else None
     loaded = _load_model(model_path, cache_dir=os.path.join(out_dir, "cache"))
     mesh = loaded["mesh"]
     if bone_map_file:
@@ -181,6 +185,7 @@ def run_selfcheck(
         ev = evaluate(
             current, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
             skip_rom=use_blender, skip_pose_frames=use_blender,
+            overlay_path=overlay_path,
         )
         posed = _posed_map(current, ev, rest_only=use_blender)
         sheet_path = os.path.join(out_dir, f"sheet_iter{it}.png")
@@ -210,6 +215,7 @@ def run_selfcheck(
         ev2 = evaluate(
             candidate, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
             skip_rom=use_blender, skip_pose_frames=use_blender,
+            overlay_path=overlay_path,
         )
         improved = (ev2["score"].get("score") or -1) > (ev["score"].get("score") or -1) + 1e-4
         if improved and not held_out_regressed(ev, ev2):
@@ -230,6 +236,7 @@ def run_selfcheck(
     final_eval = best["eval"] if reuse_best else evaluate(
         final_mesh, ref_images=ref_images, reference_mesh=ref_mesh, bone_map=bone_map,
         skip_rom=use_blender, skip_pose_frames=use_blender,
+        overlay_path=overlay_path,
     )
     posed = _posed_map(final_mesh, final_eval, rest_only=use_blender)
     frames = final_eval.get("frames") or [posed["rest"]]
@@ -258,6 +265,7 @@ def run_selfcheck(
                 final_eval["checks"], blend,
                 ref_images=ref_images, posed=posed, mesh=final_mesh,
                 reference_mesh=ref_mesh, bone_map=bone_map,
+                overlay_path=overlay_path,
             )
             final_eval["score"] = overall_score(final_eval["checks"])
             build_sheet_from_blender(blend, final_eval["checks"], sheet_path)
@@ -274,6 +282,7 @@ def run_selfcheck(
             std_eval = evaluate(
                 final_mesh, ref_images=ref_images, reference_mesh=ref_mesh,
                 bone_map=bone_map, skip_rom=False, skip_pose_frames=False,
+                overlay_path=overlay_path,
             )
             final_eval = std_eval
             frames = final_eval.get("frames") or [posed["rest"]]
@@ -329,6 +338,7 @@ def run_selfcheck(
             "turntable": (video.get("turntable") or {}).get("path"),
             "motion": (video.get("motion") or {}).get("path"),
             "combined_video": (video.get("combined") or {}).get("path"),
+            "likeness_overlay": overlay_path if overlay_path and os.path.isfile(overlay_path) else None,
             "blender_panels": (blend or {}).get("panels") if blend and blend.get("ok") else None,
         },
         "video": video,
@@ -355,7 +365,7 @@ def run_selfcheck(
 
 
 def _merge_blender_checks(checks, blend, *, ref_images=None, posed=None, mesh=None,
-                          reference_mesh=None, bone_map=None):
+                          reference_mesh=None, bone_map=None, overlay_path=None):
     """Replace ROM / motion / likeness with Blender-evaluated results when present.
 
     The stdlib `reference` block (known-good per-region stretch) is kept even
@@ -391,6 +401,7 @@ def _merge_blender_checks(checks, blend, *, ref_images=None, posed=None, mesh=No
                 rest, mesh.indices, ref_images,
                 render_pngs=render_pngs,
                 textured=True,
+                overlay_path=overlay_path,
             )
     return [by[n] for n in ("mesh_topology", "skeleton_quality", "tube_limbs", "skin_weights",
                             "likeness", "deformation_rom", "motion_loop") if n in by]

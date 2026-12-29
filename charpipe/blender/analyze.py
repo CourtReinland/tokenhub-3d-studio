@@ -227,7 +227,8 @@ def _setup_workbench(scene, mode="texture", size=256):
     except Exception:
         pass
     sh = scene.display.shading
-    # Even lighting: no shadows/cavity so all sides of a limb read the same.
+    # No harsh shadows/cavity. Grey + pose close-ups use STUDIO so form reads;
+    # textured rest/motion/turntable stay FLAT so lighting is even.
     sh.show_shadows = False
     sh.show_specular_highlight = False
     sh.show_cavity = False
@@ -242,12 +243,20 @@ def _setup_workbench(scene, mode="texture", size=256):
         sh.single_color = (1.0, 1.0, 1.0)
         scene.render.film_transparent = True
     elif mode == "grey":
-        sh.light = "FLAT"
+        sh.light = "STUDIO"
         sh.color_type = "SINGLE"
         sh.single_color = (0.72, 0.74, 0.78)
+        sh.show_specular_highlight = True
     elif mode == "vertex":
         sh.light = "FLAT"
         sh.color_type = "VERTEX"
+    elif mode == "pose":
+        sh.light = "STUDIO"
+        sh.show_specular_highlight = True
+        if _has_image_textures():
+            sh.color_type = "TEXTURE"
+        else:
+            sh.color_type = "MATERIAL"
     else:
         sh.light = "FLAT"
         if mode == "texture" and _has_image_textures():
@@ -663,7 +672,7 @@ def analyze(job):
                     (origin[2] + posed_child[2]) * 0.5,
                 )
                 render_view(
-                    name, tuple(look), hinge_up, "texture",
+                    name, tuple(look), hinge_up, "pose",
                     pts=hood_pts, target=mid, pad=1.28,
                 )
                 if name in ("l_elbow_90", "l_knee_90"):

@@ -54,11 +54,11 @@ Works on an existing **GLB** with no API key. FBX/OBJ need Blender to import.
 
 Measures:
 
-- likeness vs optional reference drawings (PNG or JPEG, including JPEG bytes named `.png`): opaque paper backgrounds are flood-filled so ordinary turnarounds work; left/right views sit on the character's matching side; a check that cannot run names the reason per view
+- likeness vs optional reference drawings (PNG or JPEG, including JPEG bytes named `.png`): opaque paper is flood-filled without eating pale clothing; silhouettes are height-normalized and torso-aligned (side views tolerate perspective); one weak side view is `WARN`, not a model fail; writes a side-by-side overlay (`likeness_overlay.png`); left/right views sit on the character's matching side; a check that cannot run names the reason per view
 - shape: tube-like limbs, topology **after welding UV-seam duplicates** (a handful of leftover non-manifold edges is `WARN`, not a model-wide fail), skeleton plausibility
 - deformation across meshes actually skinned to the tested joints (not a leftover hat named `Mesh_13`); ROM uses **anatomical** character-space poses (knees back, elbows forward, hips flex forward, shoulders up, twist about the limb). Stretch is **joint-neighborhood** + local cross-section, not AABB volume. Low-influence bones (few direct verts) are labelled `low_influence`, not unskinned. Rigid node-assembled models get `not_applicable`, not PASS
 - optional comparison to a **local** known-good rig **per body region** (all bones of torso/head/arms/legs, including split spines), not bone-for-bone. Reference profiles are cached under `~/.hy3d_qa/ref_profiles/`
-- motion_loop samples **embedded animations** in Blender at scene speed. Snap is a heights/second outlier (independent of sample count, fps, and model scale). In-place locomotion does not treat treadmill foot travel as sliding. The motion clip is a textured 512px front-¾ loop at real fps, not a 256px 8 fps flipbook. ROM poses are scored under deformation_rom, not as a fake loop
+- motion_loop samples **embedded animations** in Blender at scene speed. Snap is a heights/second outlier (independent of sample count, fps, and model scale). In-place locomotion does not treat treadmill foot travel as sliding. The motion clip is a textured 512px front-¾ loop at real fps, looped to about 3–4 s without re-rendering, not a 256px 8 fps flipbook. ROM poses are scored under deformation_rom, not as a fake loop
 - when Blender is present, stdlib LBS ROM is skipped (UV-split meshes report absurd stretch); the known-good **reference** comparison is kept on the Blender `deformation_rom` result
 - overall **FAIL** if any ran check FAILs; **incomplete** if most checks are `not_run` / `not_applicable` (that is not a PASS)
 

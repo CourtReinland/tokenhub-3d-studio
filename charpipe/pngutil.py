@@ -224,12 +224,29 @@ def _color_dist(a, b):
     return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
 
 
+def _chroma(r, g, b):
+    """Distance from grey. Paper is ~0; a cream cardigan is ~50."""
+    m = (r + g + b) // 3
+    return abs(r - m) + abs(g - m) + abs(b - m)
+
+
+def _median_rgb(samples):
+    if not samples:
+        return (255, 255, 255)
+    samples = sorted(samples, key=lambda c: c[0] + c[1] + c[2])
+    return samples[len(samples) // 2]
+
+
 def silhouette_mask(png: dict, *, luma_thresh: int = 18) -> bytes:
     """1 byte per pixel, 255 = foreground.
 
     Transparent studio renders use alpha. Opaque drawings (light paper, JPEG
     turnarounds) flood-fill from the image border so the paper is background
     even when it is brighter than the figure.
+
+    Paper is treated as near-neutral and close to the sampled border color.
+    Pale clothing (cream cardigan on grey paper) is chromatic or too far in
+    RGB to be paper, so it stays in the silhouette.
     """
     w, h, px = png["width"], png["height"], png["pixels"]
     n = w * h
@@ -253,24 +270,28 @@ def silhouette_mask(png: dict, *, luma_thresh: int = 18) -> bytes:
                     mask[i] = 255
         return bytes(mask)
 
-    # Opaque image: sample corners as paper, flood from every border pixel
-    # close to that color.
-    corners = (
-        0,
-        (w - 1) * 4,
-        (h - 1) * w * 4,
-        ((h - 1) * w + (w - 1)) * 4,
-    )
-    br = sum(px[i] for i in corners) // 4
-    bg = sum(px[i + 1] for i in corners) // 4
-    bb = sum(px[i + 2] for i in corners) // 4
-    bg_rgb = (br, bg, bb)
-    # Paper vs ink: 40/255 per channel is enough for anti-aliased line art.
-    thresh = 48 * 3
+    # Opaque image: sample a thin border as paper, flood only paper-like pixels.
+    samples = []
+    for x in range(0, w, max(1, w // 64)):
+        for y in (0, 1, h - 2, h - 1):
+            if 0 <= y < h:
+                i = (y * w + x) * 4
+                samples.append((px[i], px[i + 1], px[i + 2]))
+    for y in range(0, h, max(1, h // 64)):
+        for x in (0, 1, w - 2, w - 1):
+            if 0 <= x < w:
+                i = (y * w + x) * 4
+                samples.append((px[i], px[i + 1], px[i + 2]))
+    bg_rgb = _median_rgb(samples)
+    paper_chroma = _chroma(*bg_rgb)
+    # Tight RGB window (~10/channel) plus chroma like the paper. A 48*3 window
+    # was swallowing cream knits that sit 70–130 RGB from grey paper.
+    rgb_thresh = 30
+    chroma_slack = 16
     is_bg = bytearray(n)
     for i in range(n):
         r, g, b = px[i * 4], px[i * 4 + 1], px[i * 4 + 2]
-        if _color_dist((r, g, b), bg_rgb) <= thresh:
+        if _color_dist((r, g, b), bg_rgb) <= rgb_thresh and abs(_chroma(r, g, b) - paper_chroma) <= chroma_slack:
             is_bg[i] = 1
     visited = bytearray(n)
     stack = []
@@ -310,10 +331,15 @@ def silhouette_mask(png: dict, *, luma_thresh: int = 18) -> bytes:
         for i in range(n):
             r, g, b = px[i * 4], px[i * 4 + 1], px[i * 4 + 2]
             luma = _luma(r, g, b)
+            chroma = _chroma(r, g, b)
             if dark_paper:
                 mask[i] = 255 if luma >= luma_thresh else 0
             else:
-                mask[i] = 255 if abs(luma - paper_luma) > 28 else 0
+                # Keep chromatic pixels even when luma is close to paper.
+                if abs(chroma - paper_chroma) > chroma_slack:
+                    mask[i] = 255
+                else:
+                    mask[i] = 255 if abs(luma - paper_luma) > 28 else 0
     return bytes(mask)
 
 
@@ -404,6 +430,269 @@ def letterbox(src: dict, tw: int, th: int, fill=(8, 10, 14, 255)) -> dict:
                 di = (dy * tw + dx) * 4
                 out[di : di + 4] = sp[si : si + 4]
     return {"width": tw, "height": th, "mode": "RGBA", "pixels": bytes(out)}
+
+
+def _fg_bbox(mask: bytes, w: int, h: int):
+    x0, y0, x1, y1 = w, h, -1, -1
+    for i, v in enumerate(mask):
+        if v <= 127:
+            continue
+        x, y = i % w, i // w
+        if x < x0:
+            x0 = x
+        if x > x1:
+            x1 = x
+        if y < y0:
+            y0 = y
+        if y > y1:
+            y1 = y
+    if y1 < 0:
+        return None
+    return x0, y0, x1, y1
+
+
+def _torso_cx(mask: bytes, w: int, h: int, bbox) -> float:
+    """Horizontal centroid of the chest band so outstretched arms don't shift x."""
+    x0, y0, x1, y1 = bbox
+    bh = y1 - y0 + 1
+    band0 = y0 + int(bh * 0.28)
+    band1 = y0 + int(bh * 0.62)
+    sx = n = 0
+    for y in range(band0, min(y1, band1) + 1):
+        row = y * w
+        for x in range(x0, x1 + 1):
+            if mask[row + x] > 127:
+                sx += x
+                n += 1
+    if n < 8:
+        sx = n = 0
+        for y in range(y0, y1 + 1):
+            row = y * w
+            for x in range(x0, x1 + 1):
+                if mask[row + x] > 127:
+                    sx += x
+                    n += 1
+    return (sx / n) if n else (x0 + x1) * 0.5
+
+
+def place_height_normalized(png: dict, mask: bytes, size: int, fill=(8, 10, 14, 255)):
+    """Fit by foreground height, center on the torso x, pad/clip horizontally.
+
+    Side drawings with perspective or arms toward camera stay height-matched
+    instead of being squashed by a wide bbox letterbox.
+    """
+    w, h, px = png["width"], png["height"], png["pixels"]
+    bbox = _fg_bbox(mask, w, h)
+    if not bbox:
+        return letterbox(png, size, size, fill), letterbox_mask(mask, w, h, size, size)
+    x0, y0, x1, y1 = bbox
+    bh = max(1, y1 - y0 + 1)
+    scale = (size * 0.88) / bh
+    nh = max(1, int(round(bh * scale)))
+    torso = _torso_cx(mask, w, h, bbox)
+    dest_torso_x = size * 0.5
+    oy = (size - nh) // 2
+    out_px = bytearray(bytes(fill) * (size * size))
+    out_m = bytearray(size * size)
+    inv = 1.0 / scale
+    for dy in range(size):
+        sy = y0 + (dy - oy) * inv
+        if sy < 0 or sy >= h:
+            continue
+        isy = min(h - 1, int(sy))
+        row_s = isy * w
+        row_d = dy * size
+        for dx in range(size):
+            sx = torso + (dx - dest_torso_x) * inv
+            if sx < 0 or sx >= w:
+                continue
+            isx = min(w - 1, int(sx))
+            si = row_s + isx
+            di = row_d + dx
+            out_m[di] = mask[si]
+            so = si * 4
+            do = di * 4
+            out_px[do : do + 4] = px[so : so + 4]
+    return (
+        {"width": size, "height": size, "mode": "RGBA", "pixels": bytes(out_px)},
+        bytes(out_m),
+    )
+
+
+def shift_mask(mask: bytes, size: int, dx: int, dy: int) -> bytes:
+    if dx == 0 and dy == 0:
+        return mask
+    out = bytearray(size * size)
+    for y in range(size):
+        sy = y - dy
+        if sy < 0 or sy >= size:
+            continue
+        src = sy * size
+        dst = y * size
+        for x in range(size):
+            sx = x - dx
+            if 0 <= sx < size:
+                out[dst + x] = mask[src + sx]
+    return bytes(out)
+
+
+def shift_rgba(png: dict, dx: int, dy: int, fill=(8, 10, 14, 255)) -> dict:
+    w, h, sp = png["width"], png["height"], png["pixels"]
+    if dx == 0 and dy == 0:
+        return png
+    out = bytearray(bytes(fill) * (w * h))
+    for y in range(h):
+        sy = y - dy
+        if sy < 0 or sy >= h:
+            continue
+        for x in range(w):
+            sx = x - dx
+            if 0 <= sx < w:
+                si = (sy * w + sx) * 4
+                di = (y * w + x) * 4
+                out[di : di + 4] = sp[si : si + 4]
+    return {"width": w, "height": h, "mode": "RGBA", "pixels": bytes(out)}
+
+
+def scale_x_mask(mask: bytes, size: int, sx: float) -> bytes:
+    if abs(sx - 1.0) < 1e-6:
+        return mask
+    out = bytearray(size * size)
+    cx = size * 0.5
+    inv = 1.0 / sx
+    for y in range(size):
+        row_d = y * size
+        row_s = y * size
+        for x in range(size):
+            src_x = cx + (x - cx) * inv
+            if 0 <= src_x < size:
+                out[row_d + x] = mask[row_s + int(src_x)]
+    return bytes(out)
+
+
+def scale_x_rgba(png: dict, sx: float, fill=(8, 10, 14, 255)) -> dict:
+    w, h, sp = png["width"], png["height"], png["pixels"]
+    if abs(sx - 1.0) < 1e-6:
+        return png
+    out = bytearray(bytes(fill) * (w * h))
+    cx = w * 0.5
+    inv = 1.0 / sx
+    for y in range(h):
+        for x in range(w):
+            src_x = cx + (x - cx) * inv
+            if 0 <= src_x < w:
+                si = (y * w + int(src_x)) * 4
+                di = (y * w + x) * 4
+                out[di : di + 4] = sp[si : si + 4]
+    return {"width": w, "height": h, "mode": "RGBA", "pixels": bytes(out)}
+
+
+def _best_shift(ref: bytes, cand: bytes, size: int, *, max_shift=16, step=2):
+    best_iou = iou_masks(ref, cand)
+    best = (0, 0, cand, best_iou)
+    for dy in range(-max_shift, max_shift + 1, step):
+        for dx in range(-max_shift, max_shift + 1, step):
+            if dx == 0 and dy == 0:
+                continue
+            shifted = shift_mask(cand, size, dx, dy)
+            sc = iou_masks(ref, shifted)
+            if sc > best[3]:
+                best = (dx, dy, shifted, sc)
+    if step > 1:
+        bx, by = best[0], best[1]
+        for dy in range(by - step + 1, by + step):
+            for dx in range(bx - step + 1, bx + step):
+                if dx == bx and dy == by:
+                    continue
+                if abs(dx) > max_shift or abs(dy) > max_shift:
+                    continue
+                shifted = shift_mask(cand, size, dx, dy)
+                sc = iou_masks(ref, shifted)
+                if sc > best[3]:
+                    best = (dx, dy, shifted, sc)
+    return best
+
+
+def align_silhouettes(ref_png, ref_mask, cand_png, cand_mask, size, *, side_view=False):
+    """Height-normalize, torso-center, then search a small shift (and x-scale on sides).
+
+    Returns (ref_png, ref_mask, cand_png, cand_mask, iou, meta).
+    """
+    r_png, r_m = place_height_normalized(ref_png, ref_mask, size)
+    c_png, c_m = place_height_normalized(cand_png, cand_mask, size)
+    max_shift = 20 if side_view else 12
+    dx, dy, aligned, iou = _best_shift(r_m, c_m, size, max_shift=max_shift, step=2)
+    sx_used = 1.0
+    if side_view:
+        for sx in (0.86, 0.93, 1.07, 1.16):
+            scaled = scale_x_mask(c_m, size, sx)
+            sdx, sdy, shifted, sc = _best_shift(r_m, scaled, size, max_shift=max_shift, step=3)
+            if sc > iou + 0.01:
+                iou = sc
+                dx, dy, aligned = sdx, sdy, shifted
+                sx_used = sx
+    if abs(sx_used - 1.0) > 1e-6:
+        c_png = scale_x_rgba(c_png, sx_used)
+    c_png = shift_rgba(c_png, dx, dy)
+    meta = {"dx": dx, "dy": dy, "scale_x": round(sx_used, 3), "side_view": bool(side_view)}
+    return r_png, r_m, c_png, aligned, iou, meta
+
+
+def mismatch_overlay(ref_mask: bytes, cand_mask: bytes, size: int) -> bytes:
+    """Yellow = both, red = drawing only, green = model only, dark = neither."""
+    px = bytearray(size * size * 4)
+    n = size * size
+    for i in range(n):
+        ar = ref_mask[i] > 127
+        br = cand_mask[i] > 127
+        if ar and br:
+            c = (220, 200, 40, 255)
+        elif ar:
+            c = (220, 40, 40, 255)
+        elif br:
+            c = (40, 180, 80, 255)
+        else:
+            c = (18, 20, 26, 255)
+        px[i * 4 : i * 4 + 4] = bytes(c)
+    return bytes(px)
+
+
+def write_likeness_overlay(path, rows, size=256) -> str:
+    """Side-by-side REF | MODEL | overlay for each compared view."""
+    n = max(1, len(rows))
+    legend_h = 28
+    label_h = 22
+    gap = 8
+    cols = 3
+    w = cols * size + (cols + 1) * gap
+    h = legend_h + n * (size + label_h + gap) + gap
+    dst = bytearray(bytes((16, 18, 24, 255)) * (w * h))
+    legend = label_bar(
+        w - 2 * gap, legend_h,
+        title="YELLOW=BOTH  RED=DRAWING  GREEN=MODEL",
+        bg=(16, 18, 24, 255),
+    )
+    blit(dst, w, h, legend, w - 2 * gap, legend_h, gap, 4)
+    for i, row in enumerate(rows):
+        y = legend_h + gap + i * (size + label_h + gap)
+        iou = row.get("iou")
+        st = row.get("status") or ""
+        view = (row.get("view") or "").upper()
+        title = f"{view} {st} IOU {iou:.2f}" if iou is not None else f"{view} {st}"
+        bar = label_bar(w - 2 * gap, label_h, title=title[:48])
+        blit(dst, w, h, bar, w - 2 * gap, label_h, gap, y)
+        panels = (
+            row.get("ref_pixels"),
+            row.get("cand_pixels"),
+            row.get("overlay_pixels"),
+        )
+        for col, pix in enumerate(panels):
+            if not pix:
+                continue
+            x = gap + col * (size + gap)
+            blit(dst, w, h, pix, size, size, x, y + label_h)
+    write_rgba(path, w, h, bytes(dst))
+    return path
 
 
 def color_mae(a: dict, b: dict, mask_a: bytes, mask_b: bytes) -> float:
