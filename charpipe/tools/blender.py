@@ -17,7 +17,7 @@ class BlenderImport(Tool):
         capabilities=["fbx_import", "blend_import"],
         inputs=["fbx|blend|obj|gltf"],
         outputs=["glb"],
-        notes="Needed for FBX. Software raster covers GLB without Blender.",
+        notes="Needed for FBX import and (via analyze.py) Workbench 5.x renders / ROM / anims. Stdlib covers topology without Blender.",
     )
 
     def available(self) -> dict:

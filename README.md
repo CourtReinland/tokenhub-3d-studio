@@ -25,12 +25,12 @@ Bound to `127.0.0.1` only. Optional: `HY3D_PORT` (default `8765`).
 ## macOS setup (owner environment)
 
 - **Python:** system `python3` (this repo is written for 3.12+; the owner Mac is 3.15.3).
-- **Blender (optional, for FBX and EEVEE):** `/Applications/Blender.app` — not on `PATH`. CharPipe looks there, then `CHARPIPE_BLENDER`, then `blender` on PATH.
+- **Blender 5.x (optional, for Workbench renders, anatomical ROM, and animation sampling):** `/Applications/Blender.app` (owner is on 5.3) — not on `PATH`. CharPipe looks there, then `CHARPIPE_BLENDER`, `~/.local/opt/blender/blender`, then `blender` on PATH. Official Linux builds: https://download.blender.org/release/. Without Blender, topology/weights still run in stdlib Python and the report says rendering/ROM/anims were skipped.
 - **ffmpeg (optional, for turntable/motion mp4):** Homebrew `ffmpeg` at `/opt/homebrew/bin/ffmpeg`, or `ffmpeg` on PATH / `CHARPIPE_FFMPEG`.
 - **TokenHub:** international host `https://tokenhub-intl.tencentcloudmaas.com`. Paste the key in the UI (saved `0600` in `~/.hy3d_studio.json`) or set `TOKENHUB_API_KEY`.
 - **Angelo Lite (optional, official binary, not vendored):** `python3 charpipe_cli.py tools install-angelo` downloads [Angelo Lite 4.0.1](https://angelo.studio/download) to `~/.local/opt/angelo-lite`. Or set `CHARPIPE_ANGELO_LITE`. macOS zip: `https://downloads.angelo.studio/lite/4.0.1/Angelo-4.0.1-lite-macos-arm64.zip`.
 
-This Linux CI image has Python 3.12, ffmpeg, and a live Angelo Lite 4.0.1 install for tests. It does **not** have Blender 5.3 or Angelo Desktop. Self-check uses a built-in software rasterizer. Blender 5.3 APIs that differ from 4.x are avoided in `charpipe/blender/inspect_repair.py` (EEVEE then EEVEE_NEXT).
+This Linux CI image has Python 3.12, ffmpeg, and a live Angelo Lite 4.0.1 install for tests. Blender 5.x is optional (`CHARPIPE_BLENDER`). Without it, self-check falls back to the built-in software rasterizer and says so. `charpipe/blender/analyze.py` targets Blender 5.0–5.3 (`BLENDER_WORKBENCH`; `EEVEE_NEXT` is gone). JPEG/PNG/WebP base-color textures are rendered by Blender’s glTF importer, not the stdlib rasterizer.
 
 ## Tool-bench architecture
 
@@ -54,12 +54,12 @@ Works on an existing **GLB** with no API key. FBX/OBJ need Blender to import.
 
 Measures:
 
-- likeness vs optional reference PNGs (**silhouette IoU only** — untextured grey renders are not a textured likeness score)
-- shape: tube-like limbs, topology **after welding UV-seam duplicates**, skeleton plausibility
-- deformation across meshes actually skinned to the tested joints (not a leftover hat named `Mesh_13`); ROM p95 stretch is **joint-neighborhood**, not the whole mesh
-- optional comparison to a **local** known-good rig **per body region** (torso/head/arms/legs), not bone-for-bone. Reference profiles are cached under `~/.hy3d_qa/ref_profiles/`
-- motion_loop is `not_run` until animation tracks are sampled (ROM poses are scored under deformation_rom, not as a fake loop)
-- overall **FAIL** if any ran check FAILs (a high weighted score is not a pass)
+- likeness vs optional reference PNGs: aspect-preserving letterbox, multi-view, plus color MAE when a textured Blender render exists (untextured silhouettes are never a full likeness score)
+- shape: tube-like limbs, topology **after welding UV-seam duplicates** (a handful of leftover non-manifold edges is `WARN`, not a model-wide fail), skeleton plausibility
+- deformation across meshes actually skinned to the tested joints (not a leftover hat named `Mesh_13`); ROM uses **anatomical** character-space poses (knees back, elbows forward, hips flex forward, shoulders up, twist about the limb). Stretch is **joint-neighborhood** + local cross-section, not AABB volume. Low-influence bones (few direct verts) are labelled `low_influence`, not unskinned. Rigid node-assembled models get `not_applicable`, not PASS
+- optional comparison to a **local** known-good rig **per body region** (all bones of torso/head/arms/legs, including split spines), not bone-for-bone. Reference profiles are cached under `~/.hy3d_qa/ref_profiles/`
+- motion_loop samples **embedded animations** in Blender (snapping, loop continuity, foot sliding on in-place clips). ROM poses are scored under deformation_rom, not as a fake loop
+- overall **FAIL** if any ran check FAILs; **incomplete** if most checks are `not_run` / `not_applicable` (that is not a PASS)
 
 Then applies **conservative local repairs** (weight normalize + 1-ring smooth). Tube inflate and candy-wrapper rebind stay available but are **not** applied automatically — they were fixture-specific. A change is kept only if the score improves and held-out likeness / topology do not regress. If nothing changed, `repaired.glb` is a **byte copy** of the input (textures, UVs, materials, animations, node counts preserved). FBX/Blend imports write converted GLBs into the output/cache folder, not beside the source.
 

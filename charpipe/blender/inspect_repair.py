@@ -19,7 +19,8 @@ def _args_path():
 
 
 def _set_engine(scene):
-    for eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+    # Blender 5.x: EEVEE_NEXT is gone; Workbench is BLENDER_WORKBENCH.
+    for eng in ("BLENDER_WORKBENCH", "BLENDER_EEVEE", "CYCLES"):
         try:
             scene.render.engine = eng
             return eng
@@ -54,7 +55,8 @@ def main():
     job = json.loads(open(_args_path(), encoding="utf-8").read())
     out = {"ok": False}
     try:
-        bpy.ops.wm.read_factory_settings(use_empty=True)
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
         op = job.get("op")
         if op == "import_glb":
             _import(job["src"])

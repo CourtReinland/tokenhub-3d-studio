@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 
 from .bones import BODY_REGIONS, LIMB_ROLES, map_bones
 from .glb import bind_world_matrices, node_world_matrices, posed_positions, signed_volume, skin_positions
 from .mesh_parts import deform_mesh, detect_length_unit
 from .math3d import closest_on_segment, rotation_axis_angle, transform_point, vec_len, vec_sub
-from .pngutil import iou_masks, read_png, resize_nearest, silhouette_mask
+from .pngutil import color_mae, iou_masks, letterbox, read_png, resize_nearest, silhouette_mask
+from .poses import anatomical_pose_overrides
 from .raster import raster_mesh
 
 
@@ -20,6 +22,10 @@ def _check(name, status, **kw):
 
 def not_run(name, reason):
     return _check(name, "not_run", reason=reason, pass_=None)
+
+
+def not_applicable(name, reason):
+    return _check(name, "not_applicable", reason=reason, pass_=None)
 
 
 def _weld_remap(positions, eps=1e-5):
@@ -104,11 +110,21 @@ def mesh_defects(mesh) -> dict:
         defects.append(f"{degenerate} degenerate triangles")
     if nonmanifold:
         defects.append(f"{nonmanifold} non-manifold edges after spatial weld")
-    ok = degenerate == 0 and nonmanifold == 0
+    # A handful of leftover non-manifold edges after UV-weld is a warning, not a model-wide fail.
+    microscopic = degenerate == 0 and 0 < nonmanifold <= 8 and nonmanifold <= max(8, ntri // 4000)
+    if degenerate:
+        status, ok, sev = "FAIL", False, "error"
+    elif microscopic:
+        status, ok, sev = "WARN", True, "warning"
+    elif nonmanifold:
+        status, ok, sev = "FAIL", False, "error"
+    else:
+        status, ok, sev = "PASS", True, None
     return _check(
         "mesh_topology",
-        "PASS" if ok else "FAIL",
+        status,
         pass_=ok,
+        severity=sev,
         verts=nvert,
         tris=ntri,
         degenerate=degenerate,
@@ -240,11 +256,16 @@ def weight_quality(mesh) -> dict:
     )
 
 
-def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_views=None) -> dict:
-    """ref_images: {view_name: png_path}. Views not in loop_views are held-out."""
+def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_views=None, *, render_pngs=None, textured=False) -> dict:
+    """ref_images: {view_name: png_path}. Views not in loop_views are held-out.
+
+    Framing is letterboxed (aspect preserved). When both sides are textured,
+    a mean-abs RGB error is reported; untextured silhouettes are never a
+    full likeness score.
+    """
     if not ref_images:
         return not_run("likeness", "No reference images provided.")
-    loop_views = set(loop_views or ("front", "left"))
+    loop_views = set(loop_views or list(ref_images.keys()))
     results = []
     for view, path in ref_images.items():
         try:
@@ -252,18 +273,39 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
         except Exception as e:
             results.append({"view": view, "status": "not_run", "reason": f"could not read PNG: {e}"})
             continue
-        png = resize_nearest(png, size, size)
+        png = letterbox(png, size, size)
         ref_mask = silhouette_mask(png)
-        rast = raster_mesh(positions, indices, view=view if view in ("front", "back", "left", "right", "three_quarter") else "front", size=size)
-        iou = iou_masks(ref_mask, rast["mask"])
+        cand_png = None
+        if render_pngs and view in render_pngs and os.path.isfile(render_pngs[view]):
+            try:
+                cand_png = letterbox(read_png(render_pngs[view]), size, size)
+            except Exception:
+                cand_png = None
+        if cand_png is not None:
+            cand_mask = silhouette_mask(cand_png)
+        else:
+            rast = raster_mesh(
+                positions, indices,
+                view=view if view in ("front", "back", "left", "right", "three_quarter") else "front",
+                size=size,
+            )
+            cand_mask = rast["mask"]
+            cand_png = {"width": size, "height": size, "pixels": rast["rgba"]}
+        iou = iou_masks(ref_mask, cand_mask)
+        mae = None
+        if textured and cand_png is not None:
+            mae = color_mae(png, cand_png, ref_mask, cand_mask)
         held = view not in loop_views
+        ok = iou >= 0.55 and (mae is None or mae < 0.22)
+        kind = "silhouette+color" if mae is not None else "silhouette_only"
         results.append({
             "view": view,
-            "status": "PASS" if iou >= 0.55 else "FAIL",
-            "pass_": iou >= 0.55,
+            "status": "PASS" if ok else "FAIL",
+            "pass_": ok,
             "silhouette_iou": round(iou, 4),
+            "color_mae": None if mae is None else round(mae, 4),
             "held_out": held,
-            "kind": "silhouette_only",
+            "kind": kind,
         })
     ran = [r for r in results if r.get("status") in ("PASS", "FAIL")]
     if not ran:
@@ -280,39 +322,17 @@ def likeness_vs_images(positions, indices, ref_images: dict, size=256, loop_view
         loop_mean_iou=loop_iou,
         held_out_mean_iou=held_iou,
         views=results,
-        note="Silhouette IoU only. Untextured grey renders are not a textured likeness score.",
+        note=(
+            "Aspect-preserving letterbox. Color MAE is only scored when a textured "
+            "render exists; untextured silhouettes are not a full likeness score."
+        ),
+        textured=bool(textured),
     )
 
 
 def _pose_overrides_for_rom(mesh, bone_map):
-    """Standard range-of-motion: elbow/knee 90°, shoulder raise, forearm twist."""
-    import math
-
-    names = [n.get("name") for n in mesh.nodes]
-    roles = bone_map or map_bones(names)
-    poses = [("rest", {})]
-
-    def rot(role, axis, deg):
-        if role not in roles:
-            return None
-        return {roles[role]: rotation_axis_angle(axis, math.radians(deg))}
-
-    p = rot("forearm.L", (0, 0, 1), 90)
-    if p:
-        poses.append(("l_elbow_90", p))
-    p = rot("shin.L", (0, 0, 1), 90)
-    if p:
-        poses.append(("l_knee_90", p))
-    p = rot("upperarm.L", (0, 0, 1), -90)
-    if p:
-        poses.append(("l_shoulder_up", p))
-    p = rot("forearm.L", (1, 0, 0), 90)
-    if p:
-        poses.append(("l_forearm_twist", p))
-    p = rot("forearm.R", (0, 0, 1), -90)
-    if p:
-        poses.append(("r_elbow_90", p))
-    return poses
+    """Anatomical ROM in character/world space (not fixed local XYZ)."""
+    return anatomical_pose_overrides(mesh, bone_map)
 
 
 def _percentile(vals, p):
@@ -343,49 +363,94 @@ def _skinned_vert_count(mesh, node_i, min_w=0.25) -> int:
     return n
 
 
-def _region_losses(mesh, bone_map, poses) -> dict:
-    """Per-body-region volume loss under ROM poses (body mesh verts only)."""
+def _region_node_indices(mesh, bone_map) -> dict:
+    """All nodes belonging to a body region, including unmapped split-spine bones."""
     names = [n.get("name") for n in mesh.nodes]
     roles = bone_map or map_bones(names)
+    grouped = {region: set() for region in BODY_REGIONS}
+    for role, node_i in roles.items():
+        for region, members in BODY_REGIONS.items():
+            if role in members:
+                grouped[region].add(node_i)
+                break
+    extra = {
+        "torso": ("spine", "chest", "hips", "waist", "pelvis"),
+        "head": ("neck", "head"),
+        "arm.L": ("arm", "hand", "shoulder"),
+        "arm.R": ("arm", "hand", "shoulder"),
+        "leg.L": ("leg", "upleg", "thigh", "calf", "foot", "shin"),
+        "leg.R": ("leg", "upleg", "thigh", "calf", "foot", "shin"),
+    }
+    claimed = set().union(*grouped.values()) if grouped else set()
+    for i, n in enumerate(names):
+        if i in claimed:
+            continue
+        low = (n or "").lower().replace("mixamorig:", "").replace(":", "")
+        for region, keys in extra.items():
+            if region.endswith(".L") and not any(x in low for x in ("left", ".l", "_l")):
+                continue
+            if region.endswith(".R") and not any(x in low for x in ("right", ".r", "_r")):
+                continue
+            if any(k in low for k in keys):
+                grouped[region].add(i)
+                break
+    return {k: sorted(v) for k, v in grouped.items()}
+
+
+def _region_losses(mesh, bone_map, poses) -> dict:
+    """Per-region joint-neighborhood stretch + cross-section collapse (not AABB volume)."""
     if not mesh.has_skin:
         return {}
     skin = mesh.skins[0]
-    role_of_joint = {}
-    for role, node_i in roles.items():
-        if node_i in skin["joints"]:
-            role_of_joint[skin["joints"].index(node_i)] = role
-    groups = {region: [] for region in BODY_REGIONS}
-    for vi, js in enumerate(mesh.joints):
-        ji = int(js[0])
-        role = role_of_joint.get(ji, "")
-        for region, members in BODY_REGIONS.items():
-            if role in members:
-                groups[region].append(vi)
-                break
+    joints = skin["joints"]
+    nodes_of = _region_node_indices(mesh, bone_map)
     rest = posed_positions(mesh, None)
     out = {}
-    for region, vis in groups.items():
+    for region, node_is in nodes_of.items():
+        jis = {joints.index(n) for n in node_is if n in joints}
+        vis = []
+        if jis:
+            for vi, (js, ws) in enumerate(zip(mesh.joints, mesh.weights)):
+                for k in range(4):
+                    if int(js[k]) in jis and float(ws[k]) >= 0.12:
+                        vis.append(vi)
+                        break
         if len(vis) < 8:
-            out[region] = {"status": "not_run", "reason": "too few verts"}
+            out[region] = {"status": "not_run", "reason": "too few verts", "n_bones": len(node_is)}
             continue
-        losses = []
+        flag = set(vis)
+        stretches = []
+        collapses = []
+        axis_nodes = node_is[:1]
+        origin = rest[vis[0]]
         for pose_name, ov in poses:
             if pose_name == "rest":
                 continue
             posed = posed_positions(mesh, ov)
-            # AABB volume of the region as a cheap, topology-independent stand-in
-            def _aabb_vol(pts):
-                if not pts:
-                    return 0.0
-                xs, ys, zs = zip(*pts)
-                return max(1e-12, (max(xs) - min(xs)) * (max(ys) - min(ys)) * (max(zs) - min(zs)))
-            v0 = _aabb_vol([rest[i] for i in vis])
-            v1 = _aabb_vol([posed[i] for i in vis])
-            losses.append(max(0.0, 1.0 - v1 / v0))
+            ratios = _edge_ratios_near(rest, posed, mesh.indices, vis)
+            if ratios:
+                stretches.append(_percentile(ratios, 95))
+            # Cross-section: median distance of neighborhood verts to bone axis (up).
+            def _cs(pts):
+                ys = [pts[i][1] for i in vis]
+                cy = sum(ys) / len(ys)
+                rads = []
+                for i in vis:
+                    dx = pts[i][0] - origin[0]
+                    dz = pts[i][2] - origin[2]
+                    rads.append((dx * dx + dz * dz) ** 0.5)
+                return _percentile(rads, 50) if rads else 0.0
+            c0, c1 = _cs(rest), _cs(posed)
+            if c0 > 1e-8:
+                collapses.append(max(0.0, 1.0 - c1 / c0))
         out[region] = {
             "n_verts": len(vis),
-            "mean_volume_loss": round(sum(losses) / max(1, len(losses)), 4),
-            "worst_volume_loss": round(max(losses) if losses else 0.0, 4),
+            "n_bones": len(node_is),
+            "p95_edge_stretch": round(max(stretches) if stretches else 1.0, 4),
+            "cross_section_collapse": round(max(collapses) if collapses else 0.0, 4),
+            # keep old keys so cached ref profiles remain readable
+            "mean_volume_loss": round(max(collapses) if collapses else 0.0, 4),
+            "worst_volume_loss": round(max(collapses) if collapses else 0.0, 4),
         }
     return out
 
@@ -454,7 +519,12 @@ def _edge_ratios_near(rest, posed, indices, tagged):
 
 def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
     body = deform_mesh(mesh)
-    if not body.has_skin and not body.nodes:
+    if not body.has_skin:
+        return not_applicable(
+            "deformation_rom",
+            "No vertex skin; rigid node-assembled model — deformation is not applicable.",
+        )
+    if not body.nodes:
         return not_run("deformation_rom", "Model has no armature/skin; ROM skipped.")
     unit = detect_length_unit(body)
     poses = _pose_overrides_for_rom(body, bone_map)
@@ -462,12 +532,17 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         return not_run("deformation_rom", "Could not map elbow/knee/shoulder bones for ROM.")
 
     unskinned = []
+    low_influence = []
     pose_moved = []
     for name, ov in poses:
         if name == "rest" or not ov:
             continue
         node_i = next(iter(ov.keys()))
-        if _skinned_vert_count(body, node_i) < 4:
+        tagged, _how = _joint_neighborhood_indices(body, node_i)
+        direct = _skinned_vert_count(body, node_i)
+        if direct < 8 and tagged:
+            low_influence.append({"pose": name, "direct_verts": direct, "neighborhood_verts": len(tagged)})
+        if not tagged and direct < 4:
             unskinned.append(name)
 
     rest = posed_positions(body, None)
@@ -524,9 +599,12 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
                     compared[region] = {"status": "not_run"}
                     continue
                 compared[region] = {
-                    "candidate_mean_loss": cand.get("mean_volume_loss"),
-                    "reference_mean_loss": ref.get("mean_volume_loss"),
-                    "delta": round((cand.get("mean_volume_loss") or 0) - (ref.get("mean_volume_loss") or 0), 4),
+                    "candidate_p95_stretch": cand.get("p95_edge_stretch"),
+                    "reference_p95_stretch": ref.get("p95_edge_stretch"),
+                    "candidate_collapse": cand.get("cross_section_collapse"),
+                    "reference_collapse": ref.get("cross_section_collapse"),
+                    "delta_stretch": round((cand.get("p95_edge_stretch") or 1) - (ref.get("p95_edge_stretch") or 1), 4),
+                    "delta_collapse": round((cand.get("cross_section_collapse") or 0) - (ref.get("cross_section_collapse") or 0), 4),
                 }
             ref_row = {
                 "mode": "per_region_not_bone_for_bone",
@@ -558,6 +636,12 @@ def deformation_rom(mesh, bone_map=None, reference_mesh=None) -> dict:
         max_vertex_jump=round(snap, 4),
         poses_moved=pose_moved,
         unskinned_posed_bones=unskinned if body.has_skin else [],
+        low_influence=low_influence,
+        note=(
+            "Bones with few direct verts but a neighborhood (e.g. Mixamo LeftArm) "
+            "are low_influence, not unskinned. Stretch is joint-neighborhood edge "
+            "ratios + cross-section collapse, not AABB volume."
+        ),
         length_unit=unit,
         body_primitive=(body.extras or {}).get("deform_source_primitive"),
         regions=regions,
@@ -750,7 +834,8 @@ def skeleton_quality(mesh, bone_map=None) -> dict:
 
 
 def overall_score(checks: list) -> dict:
-    ran = [c for c in checks if c.get("status") in ("PASS", "FAIL")]
+    ran = [c for c in checks if c.get("status") in ("PASS", "FAIL", "WARN")]
+    pending = [c for c in checks if c.get("status") in ("not_run", "not_applicable")]
     if not ran:
         return {"score": None, "status": "not_run", "reason": "No checks ran."}
     weights = {
@@ -784,12 +869,26 @@ def overall_score(checks: list) -> dict:
         num += w * val
         den += w
     score = num / den if den else 0.0
-    fails = [c["name"] for c in ran if not c.get("pass_")]
-    status = "PASS" if score >= 0.7 and not fails else "FAIL"
+    fails = [c["name"] for c in ran if c.get("status") == "FAIL" or c.get("pass_") is False]
+    warns = [c["name"] for c in ran if c.get("status") == "WARN"]
+    if fails:
+        status = "FAIL"
+    elif len(pending) > len(ran):
+        status = "incomplete"
+    elif score >= 0.7:
+        status = "PASS"
+    else:
+        status = "FAIL"
     return {
         "score": round(score, 4),
         "status": status,
         "failed_checks": fails,
+        "warned_checks": warns,
         "n_ran": len(ran),
         "n_not_run": sum(1 for c in checks if c.get("status") == "not_run"),
+        "n_not_applicable": sum(1 for c in checks if c.get("status") == "not_applicable"),
+        "reason": (
+            "Most checks did not run or are not applicable; this is incomplete, not a pass."
+            if status == "incomplete" else None
+        ),
     }

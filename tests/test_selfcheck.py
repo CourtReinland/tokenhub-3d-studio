@@ -77,7 +77,7 @@ class EndToEndSelfcheck(unittest.TestCase):
             first_checks = {c["name"]: c for c in iters[0]["checks"]}
             self.assertEqual(first_checks["tube_limbs"]["status"], "FAIL")
             for c in report["checks"]:
-                self.assertIn(c["status"], ("PASS", "FAIL", "not_run"))
+                self.assertIn(c["status"], ("PASS", "FAIL", "not_run", "WARN", "not_applicable", "incomplete"))
                 if c["status"] == "PASS":
                     self.assertTrue(c.get("pass_"))
             self.assertTrue(report["repair_kept"] or report["score"]["score"] is not None)

@@ -1004,7 +1004,7 @@ HTML_PAGE = r"""<!doctype html>
   <div class="pane" id="pane-selfcheck">
     <div class="card">
       <h2>Local self-check &amp; repair (zero TokenHub cost)</h2>
-      <p class="note">Renders silhouettes, measures tube-like limbs, mesh defects, skin weights, and a standard range-of-motion. Bounded repairs are kept only when the score improves and held-out views do not regress. A check that could not run is <code>not_run</code>, never PASS.</p>
+      <p class="note">With Blender 5.x, Workbench renders real base-color textures (JPEG/PNG/WebP), anatomical ROM, and embedded animation samples. Without Blender, topology and weights still run in stdlib Python and the report says rendering was skipped. Bounded repairs are kept only when the score improves and held-out views do not regress. A check that could not run is <code>not_run</code>, never PASS. Rigid models get <code>not_applicable</code> for deformation. Overall PASS with most checks unrun is <code>incomplete</code>.</p>
       <div class="row">
         <div><label>Local GLB/FBX path</label><input id="sc_model" type="text" placeholder="/path/to/model.glb" /></div>
         <div><label>Output folder</label><input id="sc_out" type="text" placeholder="~/.hy3d_qa/run" /></div>

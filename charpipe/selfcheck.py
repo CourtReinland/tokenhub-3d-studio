@@ -22,12 +22,13 @@ from .metrics import (
     limb_thickness,
     skeleton_quality,
     weight_quality,
+    not_run,
 )
 from .repair import NOT_AUTO_REPAIRED
 from .paths import blender_bin, blender_note, ffmpeg_bin
 from .repair import apply_repairs
-from .sheet import build_sheet
-from .video import turntable_and_motion
+from .sheet import build_sheet, build_sheet_from_blender
+from .video import encode_frame_dirs, turntable_and_motion
 
 
 def _load_model(path, cache_dir=None) -> dict:
@@ -68,7 +69,7 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
         likeness_vs_images(rest, mesh.indices, ref_images or {}, loop_views=loop_views),
         deformation_rom(mesh, bone_map, reference_mesh),
     ]
-    from .metrics import _pose_overrides_for_rom, not_run
+    from .metrics import _pose_overrides_for_rom
     poses = _pose_overrides_for_rom(mesh, bone_map)
     frames = None
     poses_ran = []
@@ -76,7 +77,7 @@ def evaluate(mesh, *, ref_images=None, reference_mesh=None, bone_map=None, held_
     if n_anim:
         checks.append(not_run(
             "motion_loop",
-            f"{n_anim} animation track(s) in the file are not sampled yet; ROM is scored under deformation_rom.",
+            f"{n_anim} animation track(s) present — sampled in Blender when CHARPIPE_BLENDER is set.",
         ))
     else:
         checks.append(not_run(
@@ -217,13 +218,6 @@ def run_selfcheck(
     posed = _posed_map(final_mesh, final_eval)
     frames = final_eval.get("frames") or [posed["rest"]]
 
-    sheet_path = os.path.join(out_dir, "diagnostic_sheet.png")
-    build_sheet(
-        final_mesh, posed,
-        before_rasters=before_rasters if accepted_repair else None,
-        checks=final_eval["checks"],
-        out_path=sheet_path,
-    )
     repaired_path = os.path.join(out_dir, "repaired.glb")
     write_info = write_glb(repaired_path, final_mesh)
     orig_copy = os.path.join(out_dir, "input.glb")
@@ -234,7 +228,47 @@ def run_selfcheck(
     except Exception:
         write_glb(orig_copy, mesh)
 
-    video = turntable_and_motion(final_mesh, frames, out_dir)
+    sheet_path = os.path.join(out_dir, "diagnostic_sheet.png")
+    blend = None
+    renderer = "software_raster"
+    b = blender_bin()
+    if b:
+        from .blender_backend import analyze_character
+        blend_dir = os.path.join(out_dir, "blender")
+        blend = analyze_character(repaired_path, blend_dir, timeout=480)
+        if blend.get("ok"):
+            renderer = "blender_workbench"
+            final_eval["checks"] = _merge_blender_checks(
+                final_eval["checks"], blend, ref_images=ref_images, posed=posed, mesh=final_mesh,
+            )
+            final_eval["score"] = overall_score(final_eval["checks"])
+            build_sheet_from_blender(blend, final_eval["checks"], sheet_path)
+            video = encode_frame_dirs(
+                blend.get("turntable_frames_dir"),
+                blend.get("motion_frames_dir"),
+                out_dir,
+            )
+        else:
+            build_sheet(
+                final_mesh, posed,
+                before_rasters=before_rasters if accepted_repair else None,
+                checks=final_eval["checks"],
+                out_path=sheet_path,
+            )
+            video = turntable_and_motion(final_mesh, frames, out_dir)
+            final_eval["checks"] = list(final_eval["checks"]) + [not_run(
+                "blender_analyze",
+                blend.get("error") or "Blender analyze failed.",
+            )]
+            final_eval["score"] = overall_score(final_eval["checks"])
+    else:
+        build_sheet(
+            final_mesh, posed,
+            before_rasters=before_rasters if accepted_repair else None,
+            checks=final_eval["checks"],
+            out_path=sheet_path,
+        )
+        video = turntable_and_motion(final_mesh, frames, out_dir)
 
     reviewer = {"status": "not_run", "reason": "No CHARPIPE_REVIEWER command configured."}
     cmd = reviewer_cmd or os.environ.get("CHARPIPE_REVIEWER")
@@ -259,6 +293,7 @@ def run_selfcheck(
         "not_auto_repaired": list(NOT_AUTO_REPAIRED),
         "iterations": history,
         "checks": final_eval["checks"],
+        "pose_directions": (blend or {}).get("deformation", {}).get("child_dirs") if blend else None,
         "artifacts": {
             "report": os.path.join(out_dir, "qa_report.json"),
             "sheet": sheet_path,
@@ -266,18 +301,22 @@ def run_selfcheck(
             "turntable": (video.get("turntable") or {}).get("path"),
             "motion": (video.get("motion") or {}).get("path"),
             "combined_video": (video.get("combined") or {}).get("path"),
+            "blender_panels": (blend or {}).get("panels") if blend and blend.get("ok") else None,
         },
         "video": video,
         "reviewer": reviewer,
         "honesty": {
             "paid_api": False,
-            "renderer": "software_raster",
-            "likeness": "silhouette_only",
+            "renderer": renderer,
+            "likeness": "silhouette+color" if ref_images else "not_run",
             "glb_write": (write_info or {}).get("mode"),
+            "blender_ok": bool(blend and blend.get("ok")),
             "note": (
-                "EEVEE/Cycles renders are not_run unless CHARPIPE_BLENDER is set. "
+                "Workbench renders, anatomical ROM, and animation sampling run in Blender 5.x when present. "
                 "Untextured silhouettes are not a textured likeness score. "
                 "Repaired GLB is a copy of the input unless a weight patch was applied."
+                if b else
+                blender_note()
             ),
         },
     }
@@ -285,6 +324,36 @@ def run_selfcheck(
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(_jsonable(report), f, indent=2)
     return report
+
+
+def _merge_blender_checks(checks, blend, *, ref_images=None, posed=None, mesh=None):
+    """Replace ROM / motion / likeness with Blender-evaluated results when present."""
+    by = {c["name"]: c for c in checks}
+    deform = blend.get("deformation")
+    if deform:
+        by["deformation_rom"] = {
+            "name": "deformation_rom",
+            **deform,
+        }
+    motion = blend.get("motion")
+    if motion:
+        by["motion_loop"] = {"name": "motion_loop", **motion}
+    panels = blend.get("panels") or {}
+    render_pngs = {}
+    for view, key in (("front", "rest_front_tex"), ("left", "rest_left"), ("back", "rest_back"),
+                      ("three_quarter", "rest_three_quarter")):
+        if key in panels:
+            render_pngs[view] = panels[key]
+    if ref_images:
+        rest = posed.get("rest") if posed else (mesh.positions if mesh else None)
+        if rest is not None and mesh is not None:
+            by["likeness"] = likeness_vs_images(
+                rest, mesh.indices, ref_images,
+                render_pngs=render_pngs,
+                textured=True,
+            )
+    return [by[n] for n in ("mesh_topology", "skeleton_quality", "tube_limbs", "skin_weights",
+                            "likeness", "deformation_rom", "motion_loop") if n in by]
 
 
 def _run_reviewer(cmd, sheet_path, out_dir):

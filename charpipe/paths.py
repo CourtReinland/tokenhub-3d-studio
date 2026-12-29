@@ -29,11 +29,16 @@ def blender_bin() -> str:
     found = shutil.which("blender")
     if found:
         return found
+    home = os.path.expanduser("~")
     for p in (
+        os.path.join(home, ".local/opt/blender/blender"),
+        os.path.join(home, ".local/opt/blender-5.3.1-linux-x64/blender"),
+        os.path.join(home, ".local/opt/blender-5.3.0-linux-x64/blender"),
         "/usr/bin/blender",
         "/usr/local/bin/blender",
         "/snap/bin/blender",
-        os.path.expanduser("~/blender/blender"),
+        os.path.join(home, "blender/blender"),
+        "/Applications/Blender.app/Contents/MacOS/Blender",
     ):
         if os.path.isfile(p):
             return p
@@ -45,7 +50,10 @@ def blender_note() -> str:
     if b:
         return f"Blender: {b}"
     return (
-        "Blender not found. Self-check uses the built-in software rasterizer. "
-        "On macOS the owner path is /Applications/Blender.app (not on PATH); "
-        "set CHARPIPE_BLENDER if it lives elsewhere."
+        "Blender not found. Rendering, anatomical ROM, animation sampling, and "
+        "textured lighting need a local Blender 5.x (Workbench/Cycles CPU). "
+        "On macOS the owner path is /Applications/Blender.app (5.3); "
+        "official Linux builds: https://download.blender.org/release/ — "
+        "set CHARPIPE_BLENDER to the blender binary. Topology and weight "
+        "checks still run in stdlib Python."
     )

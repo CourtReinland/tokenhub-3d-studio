@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from .pngutil import blit, label_bar, write_rgba
 from .raster import diff_heatmap, raster_mesh
 
@@ -42,6 +44,10 @@ def _score_panel(checks, size=PANEL):
             col = (46, 160, 90, 255)
         elif st == "FAIL":
             col = (200, 60, 70, 255)
+        elif st == "WARN":
+            col = (196, 150, 40, 255)
+        elif st == "not_applicable":
+            col = (70, 78, 92, 255)
         else:
             col = (80, 86, 96, 255)
         bar_w = size - 2 * pad
@@ -159,4 +165,57 @@ def build_sheet(
         "rest_rasters": rest_r,
         "panels": [t for _r, t in panels],
         "textured": bool(rest_r["front"].get("textured")),
+    }
+
+
+def _png_panel(path, size=PANEL):
+    from .pngutil import letterbox, read_png
+
+    png = letterbox(read_png(path), size, size)
+    return png["pixels"]
+
+
+def build_sheet_from_blender(blend_result, checks, out_path, *, size=PANEL):
+    """Compose a sheet from Blender Workbench PNGs (textures, grey form, heatmaps)."""
+    panels_map = blend_result.get("panels") or {}
+    order = [
+        ("rest_front_tex", "FRONT TEX"),
+        ("rest_front_grey", "FRONT GREY"),
+        ("rest_three_quarter", "3/4 TEX"),
+        ("rest_left", "LEFT"),
+        ("rest_back", "BACK"),
+        ("l_elbow_90", "ELBOW 90"),
+        ("l_knee_90", "KNEE 90"),
+        ("l_forearm_twist", "TWIST"),
+        ("l_elbow_90_heatmap", "ELBOW HEAT"),
+        ("l_knee_90_heatmap", "KNEE HEAT"),
+        ("rest_silhouette", "SILHOUETTE"),
+        ("l_shoulder_up", "SHOULDER UP"),
+        ("l_hip_flex", "HIP FLEX"),
+    ]
+    panels = []
+    for key, title in order:
+        path = panels_map.get(key)
+        if path and os.path.isfile(path):
+            try:
+                panels.append((_png_panel(path, size), title))
+            except Exception:
+                continue
+    if checks:
+        panels.append((_score_panel(checks, size), "SCORES"))
+    if not panels:
+        return {"width": 0, "height": 0, "pixels": b"", "panels": []}
+    rows = (len(panels) + COLS - 1) // COLS
+    px, w, h = _panel_canvas(rows)
+    for i, (rgba, title) in enumerate(panels):
+        _place(px, w, h, rgba, i % COLS, i // COLS, title)
+    if out_path:
+        write_rgba(out_path, w, h, bytes(px))
+    return {
+        "width": w,
+        "height": h,
+        "pixels": bytes(px),
+        "panels": [t for _r, t in panels],
+        "textured": True,
+        "renderer": "blender_workbench",
     }

@@ -193,6 +193,47 @@ def iou_masks(a: bytes, b: bytes) -> float:
     return inter / union if union else 1.0
 
 
+def letterbox(src: dict, tw: int, th: int, fill=(8, 10, 14, 255)) -> dict:
+    """Fit src into tw×th without stretching; pad with fill."""
+    sw, sh, sp = src["width"], src["height"], src["pixels"]
+    if sw < 1 or sh < 1:
+        return {"width": tw, "height": th, "mode": "RGBA", "pixels": bytes(fill) * (tw * th)}
+    scale = min(tw / sw, th / sh)
+    nw = max(1, int(round(sw * scale)))
+    nh = max(1, int(round(sh * scale)))
+    ox = (tw - nw) // 2
+    oy = (th - nh) // 2
+    out = bytearray(bytes(fill) * (tw * th))
+    for y in range(nh):
+        sy = min(sh - 1, y * sh // nh)
+        for x in range(nw):
+            sx = min(sw - 1, x * sw // nw)
+            si = (sy * sw + sx) * 4
+            dx = ox + x
+            dy = oy + y
+            if 0 <= dx < tw and 0 <= dy < th:
+                di = (dy * tw + dx) * 4
+                out[di : di + 4] = sp[si : si + 4]
+    return {"width": tw, "height": th, "mode": "RGBA", "pixels": bytes(out)}
+
+
+def color_mae(a: dict, b: dict, mask_a: bytes, mask_b: bytes) -> float:
+    """Mean abs RGB error on overlapping foreground, 0..1."""
+    n = min(len(mask_a), len(mask_b), a["width"] * a["height"], b["width"] * b["height"])
+    pa, pb = a["pixels"], b["pixels"]
+    acc = 0.0
+    k = 0
+    for i in range(n):
+        if mask_a[i] < 127 or mask_b[i] < 127:
+            continue
+        sa, sb = i * 4, i * 4
+        acc += abs(pa[sa] - pb[sb]) + abs(pa[sa + 1] - pb[sb + 1]) + abs(pa[sa + 2] - pb[sb + 2])
+        k += 1
+    if k < 8:
+        return None
+    return (acc / k) / (3 * 255.0)
+
+
 def resize_nearest(src: dict, tw: int, th: int) -> dict:
     sw, sh, sp = src["width"], src["height"], src["pixels"]
     out = bytearray(tw * th * 4)

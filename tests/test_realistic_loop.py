@@ -185,14 +185,17 @@ class StretchAndHonesty(unittest.TestCase):
         m = MeshData()
         # Two bones: parent at origin, child at +X. A spanning edge is weighted 1.0 / 0.0 vs 0.0 / 1.0.
         m.nodes = [
-            {"name": "Hips", "parent": -1, "children": [1], "translation": (0, 0, 0),
+            {"name": "Hips", "parent": -1, "children": [1, 2], "translation": (0, 0, 0),
              "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": None, "skin": 0, "matrix": None},
-            {"name": "LeftForeArm", "parent": 0, "children": [], "translation": (1, 0, 0),
+            {"name": "LeftForeArm", "parent": 0, "children": [3], "translation": (1, 0, 0),
              "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": None, "skin": None, "matrix": None},
-            {"name": "LeftLeg", "parent": 0, "children": [], "translation": (0, -1, 0),
+            {"name": "LeftLeg", "parent": 0, "children": [4], "translation": (0, -1, 0),
+             "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": None, "skin": None, "matrix": None},
+            {"name": "LeftHand", "parent": 1, "children": [], "translation": (1, 0, 0),
+             "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": None, "skin": None, "matrix": None},
+            {"name": "LeftFoot", "parent": 2, "children": [], "translation": (0, -1, 0),
              "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": None, "skin": None, "matrix": None},
         ]
-        m.nodes[0]["children"] = [1, 2]
         m.skins = [{"joints": [0, 1, 2], "ibm": [invert_trs(translation(0, 0, 0)), invert_trs(translation(1, 0, 0)), invert_trs(translation(0, -1, 0))]}]
         m.positions = [(0, 0, 0), (2, 0, 0), (0, 0.1, 0)]
         m.indices = [(0, 1, 2)]
@@ -209,11 +212,12 @@ class StretchAndHonesty(unittest.TestCase):
         self.assertIsNotNone(elbow.get("p95_edge_stretch"), elbow)
         self.assertGreater(elbow["p95_edge_stretch"], 1.2, elbow)  # max(ratio, 1/ratio)
 
-    def test_candy_wrapper_fails_unskinned_elbow(self):
+    def test_candy_wrapper_low_influence_not_unskinned(self):
         mesh = make_humanoid(broken=True)
         rom = deformation_rom(mesh)
-        self.assertEqual(rom["status"], "FAIL", rom)
-        self.assertIn("l_elbow_90", rom.get("unskinned_posed_bones") or [])
+        low = {x["pose"] for x in (rom.get("low_influence") or [])}
+        self.assertIn("l_elbow_90", low, rom)
+        self.assertNotIn("l_elbow_90", rom.get("unskinned_posed_bones") or [])
 
 
 class TokenHubConfig(unittest.TestCase):
@@ -247,6 +251,176 @@ class FbxCachePath(unittest.TestCase):
         self.assertNotEqual(os.path.dirname(dest), os.path.dirname(src))
         self.assertTrue(dest.endswith(".charpipe.glb"))
         self.assertTrue(callable(import_to_glb))
+
+
+class PoseDirections(unittest.TestCase):
+    def _tpose_mesh(self, *, roll_quat=None):
+        """Minimal T-pose. roll_quat is a rest orientation; world joint heads stay T-pose."""
+        from charpipe.math3d import compose_trs, invert_trs, mat_mul, transform_point, translation
+
+        m = MeshData()
+        # Mixamo-like: +X left, +Y up, +Z forward.
+        worlds = {
+            "Hips": (0.0, 1.0, 0.0),
+            "LeftArm": (0.2, 1.5, 0.0),
+            "LeftForeArm": (0.5, 1.5, 0.0),
+            "LeftHand": (0.8, 1.5, 0.0),
+            "RightArm": (-0.2, 1.5, 0.0),
+            "RightForeArm": (-0.5, 1.5, 0.0),
+            "RightHand": (-0.8, 1.5, 0.0),
+            "LeftUpLeg": (0.1, 1.0, 0.0),
+            "LeftLeg": (0.1, 0.5, 0.0),
+            "LeftFoot": (0.1, 0.05, 0.0),
+            "RightUpLeg": (-0.1, 1.0, 0.0),
+            "RightLeg": (-0.1, 0.5, 0.0),
+            "RightFoot": (-0.1, 0.05, 0.0),
+            "Head": (0.0, 1.7, 0.0),
+        }
+        order = list(worlds.keys())
+        parents = {
+            "Hips": -1, "Head": 0,
+            "LeftArm": 0, "LeftForeArm": order.index("LeftArm"), "LeftHand": order.index("LeftForeArm"),
+            "RightArm": 0, "RightForeArm": order.index("RightArm"), "RightHand": order.index("RightForeArm"),
+            "LeftUpLeg": 0, "LeftLeg": order.index("LeftUpLeg"), "LeftFoot": order.index("LeftLeg"),
+            "RightUpLeg": 0, "RightLeg": order.index("RightUpLeg"), "RightFoot": order.index("RightLeg"),
+        }
+        rolled = set()
+        if roll_quat:
+            for name in order:
+                if name.endswith("ForeArm") or (name.endswith("Leg") and "Up" not in name):
+                    rolled.add(name)
+        world_mats = [None] * len(order)
+        m.nodes = []
+        for i, name in enumerate(order):
+            p = parents[name]
+            q = roll_quat if name in rolled else (0.0, 0.0, 0.0, 1.0)
+            if p < 0:
+                t = worlds[name]
+                loc = compose_trs(t, q, (1, 1, 1))
+                world_mats[i] = loc
+            else:
+                t = transform_point(invert_trs(world_mats[p]), worlds[name])
+                loc = compose_trs(t, q, (1, 1, 1))
+                world_mats[i] = mat_mul(world_mats[p], loc)
+            kids = [j for j, n in enumerate(order) if parents[n] == i]
+            m.nodes.append({
+                "name": name, "parent": p, "children": kids,
+                "translation": t, "rotation": q,
+                "scale": (1, 1, 1), "mesh": None, "skin": 0, "matrix": None,
+            })
+        ibm = [invert_trs(translation(*worlds[n])) for n in order]
+        m.skins = [{"joints": list(range(len(order))), "ibm": ibm}]
+        m.positions = [(0, 1, 0), (0.8, 1.5, 0), (0.1, 0.05, 0)]
+        m.indices = [(0, 1, 2)]
+        m.joints = [(0, 0, 0, 0)] * 3
+        m.weights = [(1, 0, 0, 0)] * 3
+        m.vertex_skinned = [True, True, True]
+        return m
+
+    def test_knee_flexes_backward_elbow_forward_shoulder_up(self):
+        from charpipe.poses import describe_pose_motion
+        m = self._tpose_mesh()
+        knee = describe_pose_motion(m, "l_knee_90")
+        self.assertTrue(knee["ok"], knee)
+        self.assertGreater(knee["dot_back"], 0.55, knee)
+        self.assertLess(abs(knee["dot_side"]), 0.45, knee)
+        elbow = describe_pose_motion(m, "l_elbow_90")
+        self.assertTrue(elbow["ok"], elbow)
+        self.assertGreater(elbow["dot_forward"], 0.55, elbow)
+        shoulder = describe_pose_motion(m, "l_shoulder_up")
+        self.assertTrue(shoulder["ok"], shoulder)
+        self.assertGreater(shoulder["dot_up"], 0.55, shoulder)
+        relbow = describe_pose_motion(m, "r_elbow_90")
+        self.assertGreater(relbow["dot_forward"], 0.55, relbow)
+        rknee = describe_pose_motion(m, "r_knee_90")
+        self.assertGreater(rknee["dot_back"], 0.55, rknee)
+
+    def test_plus_90_bone_roll_still_anatomical(self):
+        from charpipe.poses import describe_pose_motion
+        import math
+        s = math.sin(math.pi / 4)
+        c = math.cos(math.pi / 4)
+        m = self._tpose_mesh(roll_quat=(s, 0.0, 0.0, c))  # +90° around local X
+        knee = describe_pose_motion(m, "l_knee_90")
+        self.assertGreater(knee["dot_back"], 0.5, knee)
+        elbow = describe_pose_motion(m, "l_elbow_90")
+        self.assertGreater(elbow["dot_forward"], 0.5, elbow)
+
+    def test_plus_90_y_orientation_still_anatomical(self):
+        from charpipe.poses import describe_pose_motion
+        import math
+        s = math.sin(math.pi / 4)
+        c = math.cos(math.pi / 4)
+        m = self._tpose_mesh(roll_quat=(0.0, s, 0.0, c))  # +90° around local Y
+        knee = describe_pose_motion(m, "l_knee_90")
+        self.assertGreater(knee["dot_back"], 0.5, knee)
+        elbow = describe_pose_motion(m, "l_elbow_90")
+        self.assertGreater(elbow["dot_forward"], 0.5, elbow)
+        hip = describe_pose_motion(m, "l_hip_flex")
+        self.assertGreater(hip["dot_forward"], 0.45, hip)
+
+    def test_a_pose_elbow_still_flexes_forward(self):
+        from charpipe.poses import describe_pose_motion
+        m = self._tpose_mesh()
+        # Drop the left hand slightly (A-pose-ish) by lowering forearm translation in Y.
+        # LeftForeArm local was (0.3, 0, 0); add a downward component.
+        for n in m.nodes:
+            if n["name"] == "LeftForeArm":
+                t = n["translation"]
+                n["translation"] = (t[0], t[1] - 0.15, t[2])
+            if n["name"] == "LeftHand":
+                t = n["translation"]
+                n["translation"] = (t[0], t[1] - 0.15, t[2])
+        elbow = describe_pose_motion(m, "l_elbow_90")
+        self.assertGreater(elbow["dot_forward"], 0.35, elbow)
+
+    def test_twist_child_stays_near_bone_axis(self):
+        from charpipe.poses import describe_pose_motion
+        m = self._tpose_mesh()
+        tw = describe_pose_motion(m, "l_forearm_twist")
+        self.assertTrue(tw["ok"], tw)
+        # Twist rolls about the limb: the child joint (along the axis) barely translates.
+        self.assertLess(tw["delta_len"], 0.08, tw)
+
+    def test_overall_incomplete_when_most_checks_unrun(self):
+        checks = [
+            {"name": "mesh_topology", "status": "PASS", "pass_": True},
+            {"name": "skeleton_quality", "status": "not_run", "pass_": None},
+            {"name": "tube_limbs", "status": "not_run", "pass_": None},
+            {"name": "skin_weights", "status": "not_applicable", "pass_": None},
+            {"name": "likeness", "status": "not_run", "pass_": None},
+            {"name": "deformation_rom", "status": "not_applicable", "pass_": None},
+            {"name": "motion_loop", "status": "not_run", "pass_": None},
+        ]
+        sc = overall_score(checks)
+        self.assertEqual(sc["status"], "incomplete", sc)
+
+    def test_microscopic_nonmanifold_is_warn(self):
+        from charpipe.metrics import mesh_defects
+        m = MeshData()
+        # Three triangles share one edge — one leftover non-manifold edge, not a FAIL.
+        m.positions = [
+            (0, 0, 0), (1, 0, 0), (0.5, 1, 0), (0.5, -1, 0), (0.5, 0, 1),
+        ]
+        m.indices = [
+            (0, 1, 2),
+            (0, 1, 3),
+            (0, 1, 4),
+        ]
+        d = mesh_defects(m)
+        self.assertEqual(d["nonmanifold_edges"], 1, d)
+        self.assertEqual(d["status"], "WARN", d)
+        self.assertTrue(d.get("pass_"))
+        self.assertEqual(d.get("severity"), "warning")
+
+    def test_rigid_rom_is_not_applicable(self):
+        m = MeshData()
+        m.positions = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        m.indices = [(0, 1, 2)]
+        m.nodes = [{"name": "mesh", "parent": -1, "children": [], "translation": (0, 0, 0),
+                    "rotation": (0, 0, 0, 1), "scale": (1, 1, 1), "mesh": 0, "skin": None, "matrix": None}]
+        rom = deformation_rom(m)
+        self.assertEqual(rom["status"], "not_applicable", rom)
 
 
 class SheetHonesty(unittest.TestCase):
