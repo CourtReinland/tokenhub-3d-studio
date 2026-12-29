@@ -77,6 +77,20 @@ class StudioHandler(unittest.TestCase):
         h = self._req("GET", "/")
         h.do_GET()
         self.assertEqual(h._code, 200)
+        page = h.wfile.getvalue().decode("utf-8", "replace")
+        self.assertIn("data-tab=\"workbench\"", page)
+        self.assertIn("pane-workbench", page)
+        self.assertIn("/api/charpipe/doctor", page)
+
+    def test_doctor_endpoint(self):
+        h = self._req("GET", "/api/charpipe/doctor")
+        h.do_GET()
+        self.assertEqual(h._code, 200)
+        body = json.loads(h.wfile.getvalue().decode("utf-8"))
+        ids = {t["id"] for t in body["tools"]}
+        self.assertIn("local.selfcheck", ids)
+        self.assertIn("angelo.lite.check", ids)
+        self.assertTrue(body["safety"]["reference_models_never_leave_the_machine"])
 
 
 class StudioSubmitUsesPayloadBuilder(unittest.TestCase):

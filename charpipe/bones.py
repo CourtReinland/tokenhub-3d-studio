@@ -177,17 +177,6 @@ def map_bones(node_names, user_map=None) -> dict:
                 _bind(role, i)
                 break
 
-    for i, n in enumerate(names):
-        if is_helper_bone(n):
-            continue
-        leaf = (n or "").split(":")[-1].split("|")[-1]
-        for rx, role in _NS:
-            if role in out:
-                continue
-            if rx.search(leaf) or rx.search(n or ""):
-                _bind(role, i)
-                break
-
     for role, aliases in ROLE_ALIASES.items():
         if role in out:
             continue
@@ -200,6 +189,18 @@ def map_bones(node_names, user_map=None) -> dict:
             continue
         for nn, i in by_norm.items():
             if _norm(role) in nn or any(_norm(al) in nn and len(al) > 4 for al in aliases):
+                _bind(role, i)
+                break
+
+    # Namespaced Maya-style names fill roles Mixamo/VRM/AccuRIG aliases missed.
+    for i, n in enumerate(names):
+        if is_helper_bone(n):
+            continue
+        leaf = (n or "").split(":")[-1].split("|")[-1]
+        for rx, role in _NS:
+            if role in out:
+                continue
+            if rx.search(leaf) or rx.search(n or ""):
                 _bind(role, i)
                 break
     return out

@@ -1,8 +1,26 @@
 # TokenHub 3D Local Studio + CharPipe
 
-Zero-dependency Python 3 local web UI for **Tencent Cloud TokenHub** 3D generation, plus a **game-character pipeline** that can check and repair its own output on your machine.
+Zero-dependency Python 3 local web UI for **Tencent Cloud TokenHub** 3D generation, plus a **game-character workbench**: a recipe of tools from different makers that can check and repair its own output on your machine.
 
 `python3 hy3d_studio.py` still starts the studio with **no pip installs**. Existing `~/.hy3d_studio.json`, `~/.hy3d_jobs.json`, `~/.hy3d_draft/`, and the `qa/` scripts keep working.
+
+**This app is meant to run locally on the owner’s Mac.** There is no hosted deploy.
+
+## Start (local only)
+
+From the repo root:
+
+```bash
+python3 hy3d_studio.py
+```
+
+Then open:
+
+- Studio home: [http://127.0.0.1:8765/](http://127.0.0.1:8765/)
+- **Workbench / pipeline UI:** click the **Workbench** tab on that page (same origin; doctor + editable recipe). Direct markers in the HTML: `#pane-workbench`, `data-tab="workbench"`.
+- JSON doctor: [http://127.0.0.1:8765/api/charpipe/doctor](http://127.0.0.1:8765/api/charpipe/doctor)
+
+Bound to `127.0.0.1` only. Optional: `HY3D_PORT` (default `8765`).
 
 ## macOS setup (owner environment)
 
@@ -10,15 +28,23 @@ Zero-dependency Python 3 local web UI for **Tencent Cloud TokenHub** 3D generati
 - **Blender (optional, for FBX and EEVEE):** `/Applications/Blender.app` — not on `PATH`. CharPipe looks there, then `CHARPIPE_BLENDER`, then `blender` on PATH.
 - **ffmpeg (optional, for turntable/motion mp4):** Homebrew `ffmpeg` at `/opt/homebrew/bin/ffmpeg`, or `ffmpeg` on PATH / `CHARPIPE_FFMPEG`.
 - **TokenHub:** international host `https://tokenhub-intl.tencentcloudmaas.com`. Paste the key in the UI (saved `0600` in `~/.hy3d_studio.json`) or set `TOKENHUB_API_KEY`.
+- **Angelo Lite (optional, official binary, not vendored):** `python3 charpipe_cli.py tools install-angelo` downloads [Angelo Lite 4.0.1](https://angelo.studio/download) to `~/.local/opt/angelo-lite`. Or set `CHARPIPE_ANGELO_LITE`. macOS zip: `https://downloads.angelo.studio/lite/4.0.1/Angelo-4.0.1-lite-macos-arm64.zip`.
+
+This Linux CI image has Python 3.12, ffmpeg, and a live Angelo Lite 4.0.1 install for tests. It does **not** have Blender 5.3 or Angelo Desktop. Self-check uses a built-in software rasterizer. Blender 5.3 APIs that differ from 4.x are avoided in `charpipe/blender/inspect_repair.py` (EEVEE then EEVEE_NEXT).
+
+## Tool-bench architecture
+
+The pipeline is a **harness**, not a single vendor stack. A recipe (JSON, persisted on the project as `recipe.json`, resumable via `recipe_runs/latest.json`) lists tools in order. Each adapter implements the same small interface: capabilities, availability, inputs/outputs, cost, where it runs, license note.
+
+Third-party tools (TokenHub, Angelo, Blender) are **installed separately** and called through their public interface (HTTP API, CLI, or MCP). They are **never vendored** into this repo.
+
+- Remote or third-party sends need clear opt-in (`--allow-remote` / `CHARPIPE_ALLOW_REMOTE=1`, plus `--allow-tokenhub` for paid stages).
+- A **reference rig never leaves the machine**.
 
 ```bash
-python3 hy3d_studio.py
-# http://127.0.0.1:8765  — bound to localhost only
+python3 charpipe_cli.py tools doctor
+python3 charpipe_cli.py recipe run --project ~/.hy3d_projects/character --glb ./hero.glb
 ```
-
-Optional: `HY3D_PORT` (default `8765`).
-
-This Linux CI image has Python 3.12 and ffmpeg, **not** Blender 5.3. Self-check tests use a built-in software rasterizer. Blender 5.3 APIs that differ from 4.x are avoided in `charpipe/blender/inspect_repair.py` (EEVEE then EEVEE_NEXT).
 
 ## What v1 actually does
 
@@ -30,11 +56,11 @@ Measures:
 
 - likeness vs optional reference PNGs (silhouette IoU)
 - shape: tube-like limbs (thickness / bone length), mesh topology
-- rigged ROM: elbow/knee 90°, shoulder raise, forearm twist — volume loss, edge stretch, limb AABB overlap, weight problems
-- optional comparison to a **local** known-good rig under the same poses
+- rigged ROM on the **body mesh** (accessories excluded): elbow/knee 90°, shoulder raise, forearm twist — volume loss, **p95** edge stretch, limb AABB overlap, unskinned posed bones, weight problems
+- optional comparison to a **local** known-good rig **per body region** (torso/head/arms/legs), not bone-for-bone
 - motion stand-in: ping-pong of those ROM poses (loop gap, foot slide, snapping)
 
-Then applies **bounded local repairs** (normalize weights, re-bind candy-wrapper skips, inflate tubes, weld coincident verts) and **keeps a change only if the score improves and held-out views do not regress**.
+Then applies **bounded local repairs** (normalize weights, re-bind candy-wrapper skips, inflate tubes) and **keeps a change only if the score improves** and held-out likeness / topology do not regress.
 
 Each run writes `qa_report.json`, one diagnostic contact sheet, `repaired.glb`, and ffmpeg turntable/motion clips when ffmpeg is present.
 
@@ -45,7 +71,33 @@ python3 charpipe_cli.py make-humanoid --out /tmp/broken.glb --broken
 python3 charpipe_cli.py selfcheck --model /tmp/broken.glb --out-dir ./qa_out
 ```
 
-### 2. TokenHub stages (paid — mocked in tests)
+### 2. Angelo as an inline workbench tool
+
+Angelo is a Blender fork ([docs](https://angelo.studio/docs), [download](https://angelo.studio/download)). This repo does **not** copy its source.
+
+**Angelo Lite 4.0.1** is the v1 adapter: a ~2 MB official C++ glTF/GLB CLI (zero Blender, zero GPU, **zero LLM**). Live-verified on Linux CI:
+
+| Command | Result on this VM |
+| --- | --- |
+| `angelo-lite version` | `{"name":"angelo-lite","version":"4.0.1",...}` |
+| `angelo-lite inspect <glb>` | JSON inventory (meshes, skins, bounds) |
+| `angelo-lite check <glb> --profile unreal --rig humanoid` | engine/rig gate (exit 2 = issues found) |
+| `angelo-lite fix in.glb out.glb --origin base --height 1.75` | origin/height normalize |
+| `angelo-lite optimize in.glb out.glb --ratio 0.5` | meshoptimizer LOD |
+| `angelo-lite shot <glb> --view sheet --out sheet.png` | CPU contact sheet |
+
+Results go through the same local scorer; `keep_if: score_improves` drops an Angelo output that makes the character worse.
+
+**Not live-verified (documented only):** Angelo Desktop `angelo --file path.blend status\|tools\|call\|batch`, Headless Server `angelo-server` / `POST /v1/batch-rig-export`. Set `CHARPIPE_ANGELO` / `CHARPIPE_ANGELO_SERVER` if you install them. GitHub Releases for `call-me-sensei-app/angelo` are empty; use the official download CDN.
+
+**LLM / money:** in-app agent chat and `angelo_send` need **your** ChatGPT / Claude / local key. Lite CLI does not. CharPipe never spends that money.
+
+```bash
+python3 charpipe_cli.py tools install-angelo   # official Lite binary → ~/.local/opt/angelo-lite
+python3 charpipe_cli.py tools doctor
+```
+
+### 3. TokenHub stages (paid — mocked in tests)
 
 `generate` (Tripo / Hunyuan) → `retopo` → `rig_check` → `rig` → `animate`.
 
@@ -56,16 +108,35 @@ python3 charpipe_cli.py selfcheck --model /tmp/broken.glb --out-dir ./qa_out
 
 Anonymous public hosting of **your models** is **not** done unless you pass a URL you already control. View images still use the existing temp image hosts (same as before) because TokenHub needs HTTPS inputs.
 
-### 3. Character project + 2.5D
+### 4. Character project + 2.5D
 
-`~/.hy3d_projects/<name>/` holds sources, turnaround, puppet, outputs, QA.
+`~/.hy3d_projects/<name>/` holds sources, turnaround, puppet, outputs, QA, `recipe.json`.
 
 - Ingest pose PNG packs with `manifest.json` (closed/half/open/blink).
 - Modest built-in image→layered 2.5D (painted mouth/blink). **Not** Live2D Cubism rigging.
 - Side-by-side likeness paths via `project show` and the studio **Character project** tab.
-- Known-good reference rig: local path only, never uploaded.
+- Known-good reference rig: local path only, never uploaded or named in the repo.
 
-### 4. API mismatch fixes (verified against public docs)
+### 5. Reference rig loader (private yardstick)
+
+The owner’s high-end rig stays on disk and is **not** distributed. The loader is tested against a license-clean fixture that mimics that *kind* of asset:
+
+- many separate meshes (body, clothes, hair, eyes, teeth, rigid accessory)
+- centimeter FBX scale (bbox height > 10 → cm; ratios stay unitless)
+- dozens of deform bones plus helper `_scale_joint`, `_stretchRig_twist_n_joint`, `_psd_*` (skipped)
+- namespaced names: `L_arm_1_joint`, `L_leg_1_joint`, `M_spine_1_joint` … `M_spine_7_joint`
+- T-pose, no animation
+
+Deformation is compared **per body region** on the body mesh (accessories excluded), not skeleton-to-skeleton. Mixamo / Tripo / VRM / AccuRIG aliases are built in. Override with a user JSON map (`charpipe/bone_maps/common.json` or `--bone-map`).
+
+**FBX exports usually lose driven correctives.** That is expected; region volume-loss is the yardstick, not matching `_psd_*` bones.
+
+```bash
+python3 charpipe_cli.py make-humanoid --out /tmp/ns.glb --namespaced
+python3 charpipe_cli.py selfcheck --model /tmp/ns.glb --out-dir ./qa_out --bone-map charpipe/bone_maps/common.json
+```
+
+### 6. API mismatch fixes (verified against public docs)
 
 - `hy-3d-express` no longer sends `generate_type`, `face_count`, or `multi_view_images`. Geometry is `enable_geometry`.
 - Face-count clamp: 3.6 `[1000, 2e6]`; 3.1/3.0 `[3000, 1.5e6]`.
@@ -78,6 +149,7 @@ Anonymous public hosting of **your models** is **not** done unless you pass a UR
 
 ```bash
 python3 charpipe_cli.py -h
+python3 charpipe_cli.py tools doctor
 python3 -m charpipe selfcheck --model ./hero.glb --out-dir ./qa_out
 ```
 
@@ -95,7 +167,7 @@ Optional vision reviewer: `CHARPIPE_REVIEWER=/path/to/cmd` (args: sheet.png out_
 python3 -m unittest discover -s tests -v
 ```
 
-Includes a mocked generate→retopo→rig→animate chain (no network) and a **real** local check/repair on a procedural rigged humanoid with tube limbs and bad weights.
+Includes a mocked generate→retopo→rig→animate chain (no network), a **real** local check/repair on a procedural rigged humanoid with tube limbs and bad weights, a namespaced multi-mesh fixture, and **live** Angelo Lite CLI calls when the official binary is installed.
 
 ## Local files (never commit)
 
@@ -103,11 +175,12 @@ Includes a mocked generate→retopo→rig→animate chain (no network) and a **r
 - `~/.hy3d_jobs.json` — job history / task IDs
 - `~/.hy3d_draft/` — draft view images
 - `~/.hy3d_projects/` — character projects
+- `~/.local/opt/angelo-lite/` — official Angelo Lite binary (outside git)
 - `~/Downloads/hy3d-models/` — default TokenHub downloads
 
 ## Security
 
-The HTTP server binds `127.0.0.1`. Requests with a non-localhost `Host` are rejected (DNS rebinding). Cross-origin POSTs are rejected. The API key is never placed on a Blender/ffmpeg command line.
+The HTTP server binds `127.0.0.1`. Requests with a non-localhost `Host` are rejected (DNS rebinding). Cross-origin POSTs are rejected. The API key is never placed on a Blender/ffmpeg/Angelo command line.
 
 ## Outboard `qa/` (unchanged)
 
@@ -118,7 +191,7 @@ The HTTP server binds `127.0.0.1`. Requests with a non-localhost `Host` are reje
 - Automatic Live2D Cubism rigging
 - Paid auto-retry of submits
 - Uploading local GLBs to anonymous public hosts
-- Full garment / hair-card studio (Angelo-class); optional hook if Angelo is installed separately (GPL-3.0 — not vendored)
+- Angelo Desktop/Server rigging, twist/corrective bones, 2.5D puppeting (need Desktop/Server; Lite cannot rig)
 - Baking Mixamo clips from the web
 - Vision-LLM reviewer (hook only today)
 - Native FBX parser without Blender
@@ -126,4 +199,4 @@ The HTTP server binds `127.0.0.1`. Requests with a non-localhost `Host` are reje
 
 ## License
 
-This public repository has **no LICENSE file**. Do not vendor GPL-3.0 Angelo (or unlicensed third-party) source. Ideas from public posts were reimplemented independently.
+This public repository has **no LICENSE file**. Do not vendor Angelo source (Lite is GPL-2.0-or-later; Desktop is a GPL Blender fork). Official binaries stay outside this repo. Ideas from public posts were reimplemented independently.

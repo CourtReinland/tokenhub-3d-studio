@@ -70,7 +70,8 @@ class MeshData:
 
 
 def read_glb(path) -> MeshData:
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     if data[:4] != b"glTF":
         raise ValueError(f"Not a GLB: {path}")
     magic, version, length = struct.unpack_from("<4sII", data, 0)

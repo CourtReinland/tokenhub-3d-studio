@@ -49,3 +49,9 @@ Do **not** set `export_orientation` on generate if you will rig/retopo later.
 - Rig: `tripo-3d-rigging-check` then `tripo-3d-rigging` (`spec`: mixamo\|vrm) or `hy-3d-rigging`
 
 Paid retries stay **0**. `--credit-cap` refuses a new submit that would exceed it.
+
+## Workbench recipe (local + paid)
+
+The same stages are tools on the workbench. `python3 charpipe_cli.py tools doctor` shows what is installed. `recipe run --project … --glb …` runs local Angelo Lite + self-check and **skips** TokenHub unless a key is present and you pass `--allow-tokenhub`. Reference models never leave the machine.
+
+Studio UI (local only): `python3 hy3d_studio.py` then http://127.0.0.1:8765/ — **Workbench** tab (`#pane-workbench`).
