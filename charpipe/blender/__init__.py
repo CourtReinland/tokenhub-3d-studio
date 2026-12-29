@@ -1,0 +1,1 @@
+# Blender scripts; imported only by blender_backend when Blender is installed.

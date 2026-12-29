@@ -4,7 +4,16 @@ __pycache__/
 .hy3d_studio.json
 .hy3d_jobs.json
 .hy3d_draft/
+.hy3d_projects/
+.hy3d_qa/
+qa_out/
+reference_profiles/
 *.glb
 *.fbx
 *.obj
 *.zip
+*.tar.xz
+*.blend
+angelo-lite
+angelo-lite.exe
+charpipe_projects/

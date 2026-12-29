@@ -1,0 +1,4 @@
+{
+  "_comment": "User-editable bone role map. Keys are CharPipe deform roles; values are bone names in the GLB/FBX. Namespaced Maya-style examples (L_arm_1_joint, M_spine_1_joint) and Mixamo/Tripo/VRM/AccuRIG aliases are already built in — only add overrides here. Helper bones matching _scale_joint, _stretchRig_twist_n_joint, or _psd_* are always skipped.",
+  "roles": {}
+}

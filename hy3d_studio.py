@@ -26,6 +26,10 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from charpipe.client import TokenHubClient
+from charpipe.payloads import FACE_COUNT_RANGE, build_generate_payload, model_availability_note
+from charpipe.security import host_allowed, origin_allowed
+
 PORT = int(os.environ.get("HY3D_PORT", "8765"))
 CONFIG_PATH = pathlib.Path.home() / ".hy3d_studio.json"
 JOBS_PATH = pathlib.Path.home() / ".hy3d_jobs.json"
@@ -69,10 +73,10 @@ DEFAULT_SETTINGS = {
 BUILTIN_3D_MODELS = [
     {"id": "hy-3d-3.6", "label": "Hunyuan 3D 3.6 (hy-3d-3.6)", "family": "hy3d"},
     {"id": "hy-3d-3.1", "label": "Hunyuan 3D 3.1 (hy-3d-3.1)", "family": "hy3d"},
-    {"id": "hy-3d-3.0", "label": "Hunyuan 3D 3.0 (hy-3d-3.0)", "family": "hy3d"},
+    {"id": "hy-3d-3.0", "label": "Hunyuan 3D 3.0 (China-mainland docs only)", "family": "hy3d", "warning": "china_only"},
     {"id": "hy-3d-express", "label": "Hunyuan 3D Express (hy-3d-express)", "family": "hy3d"},
     {"id": "tripo-3d-3.1", "label": "Tripo 3D 3.1 (tripo-3d-3.1)", "family": "tripo"},
-    {"id": "tripo-3d-p2", "label": "Tripo 3D P2 (tripo-3d-p2)", "family": "tripo"},
+    {"id": "tripo-3d-p2", "label": "Tripo 3D P2 (confirm via GET /v1/models)", "family": "tripo", "warning": "not_on_intl_list"},
     {"id": "tripo-3d-p1", "label": "Tripo 3D P1 (tripo-3d-p1)", "family": "tripo"},
 ]
 
@@ -310,10 +314,21 @@ def clear_draft():
                     pass
 
 
-def http_json(url, payload, api_key, timeout=60, retries=3):
+def http_json(url, payload, api_key, timeout=60, retries=3, idempotent=None):
+    """POST JSON. Query/download may retry; submit must not (a 5xx may already have billed).
+
+    idempotent defaults to True when retries>0 was the historical query path. Callers
+    that submit paid jobs must pass retries=0.
+    """
+    if retries and retries > 0 and "/submit" in (url or ""):
+        retries = 0
     data = json.dumps(payload).encode("utf-8")
     last_err = None
-    for attempt in range(retries):
+    attempts = max(1, retries if retries > 0 else 1)
+    # retries=0 means a single attempt
+    if retries == 0:
+        attempts = 1
+    for attempt in range(attempts):
         req = urllib.request.Request(
             url,
             data=data,
@@ -322,7 +337,7 @@ def http_json(url, payload, api_key, timeout=60, retries=3):
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "hy3d-local-studio/2.0",
+                "User-Agent": "hy3d-local-studio/3.1",
             },
         )
         try:
@@ -331,13 +346,13 @@ def http_json(url, payload, api_key, timeout=60, retries=3):
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             last_err = RuntimeError(f"HTTP {e.code}: {body}")
-            if e.code >= 500 and attempt < retries - 1:
+            if e.code >= 500 and attempt < attempts - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise last_err from e
         except Exception as e:
             last_err = e
-            if attempt < retries - 1:
+            if attempt < attempts - 1:
                 time.sleep(2 * (attempt + 1))
                 continue
             raise last_err from e
@@ -575,107 +590,27 @@ def run_submit_job(local_id, req_data):
                 raw = base64.b64decode(item["data_b64"].split(",", 1)[-1])
                 u = upload_temp_image(raw, item.get("name") or f"{slot_key}.png")
             uploaded_urls[slot_key] = u
+            item["url"] = u
             return u
 
-        if is_tripo:
-            payload = {"model": model}
+        note = model_availability_note(model)
+        if note:
+            update_job(local_id, model=model, status="starting", message=note)
+
+        needs_hosted_views = is_tripo or (is_multiview and model != "hy-3d-express")
+        if needs_hosted_views:
             update_job(local_id, model=model, status="uploading", message=f"Uploading view(s) for {model}...")
-            f_url = ensure_url("front", front)
-            if not is_multiview:
-                payload["input"] = f_url
-            else:
-                mv_obj = {"front": f_url}
-                for vk in ("back", "left", "right"):
-                    if views.get(vk):
-                        mv_obj[vk] = ensure_url(vk, views[vk])
-                payload["inputs"] = [mv_obj]
+            ensure_url("front", front)
+            for vk in extra_view_keys:
+                ensure_url(vk, views[vk])
             update_job(local_id, uploaded_urls=uploaded_urls)
             save_draft_urls(uploaded_urls)
 
-            t_tex = bool(req_data.get("tripo_texture", True))
-            t_pbr = bool(req_data.get("tripo_pbr", True))
-            t_quad = bool(req_data.get("tripo_quad", False))
-            t_tq = (req_data.get("tripo_tex_quality") or "standard").strip()
-            t_gq = (req_data.get("tripo_geo_quality") or "standard").strip()
-            t_align = (req_data.get("tripo_tex_align") or "original_image").strip()
-            t_low = bool(req_data.get("tripo_smart_low_poly", False))
-            t_delight = bool(req_data.get("tripo_delight", True))
+        payload = build_generate_payload(req_data)
 
-            payload["texture"] = t_tex
-            payload["pbr"] = t_pbr
-            if t_tex or t_pbr:
-                payload["texture_quality"] = t_tq
-                payload["texture_alignment"] = t_align
-                if t_tq == "fast" or not t_delight:
-                    payload["texture_version"] = "v3.5-20260815"
-                    payload["delight"] = t_delight
-            if model == "tripo-3d-3.1":
-                payload["geometry_quality"] = t_gq
-                if t_low:
-                    payload["smart_low_poly"] = True
-            if model in ("tripo-3d-3.1", "tripo-3d-p2") and t_quad:
-                payload["quad"] = True
-            fl = int(req_data.get("tripo_face_limit") or 0)
-            if fl > 0:
-                if model == "tripo-3d-p1":
-                    fl = max(50, min(fl, 20000))
-                elif model == "tripo-3d-p2":
-                    fl = max(48, min(fl, 25000 if t_quad else 50000))
-                else:
-                    fl = max(500, min(fl, 25000 if t_quad else (2000000 if t_gq == "detailed" else 1500000)))
-                payload["face_limit"] = fl
-        else:
-            payload = {
-                "model": model,
-                "generate_type": req_data.get("generate_type", "Normal"),
-                "face_count": int(req_data.get("face_count", 500000)),
-            }
-            if payload["generate_type"] == "Normal":
-                payload["enable_pbr"] = bool(req_data.get("enable_pbr", True))
-                if model == "hy-3d-3.6":
-                    payload["tex_res"] = req_data.get("tex_res", "4k")
-                    payload["tex_fmt"] = req_data.get("tex_fmt", "jpeg")
-                    payload["seam_less"] = bool(req_data.get("seam_less", False))
-                    payload["bake_lighting"] = bool(req_data.get("bake_lighting", False))
-                    if is_multiview:
-                        ao = float(req_data.get("ao_strength", 0.0))
-                        if ao > 0:
-                            payload["ao_strength"] = ao
-
-            extra_fmt = (req_data.get("result_format") or "").strip().upper()
-            if extra_fmt and extra_fmt != "DEFAULT":
-                payload["result_format"] = extra_fmt
-
-            if not is_multiview:
-                if front.get("url"):
-                    payload["image_url"] = front["url"].strip()
-                else:
-                    b64 = front["data_b64"]
-                    if "," in b64:
-                        b64 = b64.split(",", 1)[1]
-                    payload["image_base64"] = b64
-            else:
-                update_job(local_id, model=model, status="uploading", message=f"Uploading views for {model}...")
-                f_url = ensure_url("front", front)
-                payload["image_url"] = f_url
-                mv_list = []
-                for vk in extra_view_keys:
-                    vurl = ensure_url(vk, views[vk])
-                    mv_list.append({"view_type": vk, "view_image_url": vurl})
-                payload["multi_view_images"] = mv_list
-                update_job(local_id, uploaded_urls=uploaded_urls)
-                save_draft_urls(uploaded_urls)
-
-        update_job(local_id, model=model, status="submitting", host=host, out_dir=out_dir, job_name=job_name, message=f"Submitting {model} job to {host}...")
-        try:
-            sub = http_json(f"{host}/v1/api/3d/submit", payload, api_key)
-        except RuntimeError as sub_err:
-            # Defensive fallback: if Tripo multiview rejects list-wrapped inputs, retry as single object
-            if is_tripo and isinstance(payload.get("inputs"), list) and "inputs" in str(sub_err).lower():
-                payload["inputs"] = payload["inputs"][0]
-                sub = http_json(f"{host}/v1/api/3d/submit", payload, api_key)
-            else:
-                raise
+        update_job(local_id, model=model, status="submitting", host=host, out_dir=out_dir, job_name=job_name, message=f"Submitting {model} job to {host} (no retry — a 5xx may already have billed)...")
+        # Never retry submit. Do not change the payload and submit again (that is a second paid job).
+        sub = TokenHubClient(host, api_key).submit(payload)
 
         task_id = sub.get("id")
         if not task_id:
@@ -765,6 +700,13 @@ HTML_PAGE = r"""<!doctype html>
   .badge.error { background:#3d1920; color:#ffb3ba; }
   .note { font-size:11.5px; color:var(--muted); margin-top:8px; line-height:1.45; }
   .inline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:16px; }
+  .tab { background:#1c2433; color:var(--muted); border:1px solid var(--line); border-radius:8px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; }
+  .tab.on { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .pane { display:none; }
+  .pane.on { display:block; }
+  .sheetimg { max-width:100%; border-radius:10px; border:1px solid var(--line); background:#090c12; }
+  .warnnote { font-size:12px; color:#ffd480; background:#3b2d14; border:1px solid #6b4e19; border-radius:8px; padding:8px 10px; margin-top:8px; }
 </style>
 </head>
 <body>
@@ -772,7 +714,7 @@ HTML_PAGE = r"""<!doctype html>
   <div class="topbar">
     <div>
       <h1>TokenHub 3D Local Studio</h1>
-      <div class="sub">Drop 1–4 views, pick your TokenHub settings, and auto-download `.glb` / `.zip` straight to your Mac.</div>
+      <div class="sub">Generate with TokenHub, keep character projects, and run a <strong>zero-cost local</strong> self-check/repair loop on any GLB.</div>
     </div>
     <div class="inline">
       <button class="btn sec" id="open_dir" type="button">Open Save Folder</button>
@@ -780,6 +722,15 @@ HTML_PAGE = r"""<!doctype html>
     </div>
   </div>
 
+  <div class="tabs" id="tabs">
+    <button class="tab on" type="button" data-tab="generate">Generate</button>
+    <button class="tab" type="button" data-tab="project">Character project</button>
+    <button class="tab" type="button" data-tab="pipeline">Pipeline (paid)</button>
+    <button class="tab" type="button" data-tab="workbench">Workbench</button>
+    <button class="tab" type="button" data-tab="selfcheck">Self-check (free)</button>
+  </div>
+
+  <div class="pane on" id="pane-generate">
   <div class="card">
     <h2>1. TokenHub Connection</h2>
     <div class="row">
@@ -826,10 +777,10 @@ HTML_PAGE = r"""<!doctype html>
         <select id="model">
           <option value="hy-3d-3.6">Hunyuan 3D 3.6 (hy-3d-3.6)</option>
           <option value="hy-3d-3.1">Hunyuan 3D 3.1 (hy-3d-3.1)</option>
-          <option value="hy-3d-3.0">Hunyuan 3D 3.0 (hy-3d-3.0)</option>
+          <option value="hy-3d-3.0">Hunyuan 3D 3.0 (China-mainland docs only)</option>
           <option value="hy-3d-express">Hunyuan 3D Express (hy-3d-express)</option>
           <option value="tripo-3d-3.1">Tripo 3D 3.1 (tripo-3d-3.1)</option>
-          <option value="tripo-3d-p2">Tripo 3D P2 (tripo-3d-p2)</option>
+          <option value="tripo-3d-p2">Tripo 3D P2 (confirm via GET /v1/models)</option>
           <option value="tripo-3d-p1">Tripo 3D P1 (tripo-3d-p1)</option>
         </select>
         <div class="note" id="models_note" style="margin-top:4px;"></div>
@@ -850,7 +801,7 @@ HTML_PAGE = r"""<!doctype html>
           </select>
         </div>
         <div>
-          <label>Target Face Count (1,000 – 2,000,000)</label>
+          <label id="face_count_label">Target Face Count (depends on model)</label>
           <input id="face_count" type="number" min="1000" max="2000000" step="10000" value="500000" />
         </div>
         <div>
@@ -923,7 +874,7 @@ HTML_PAGE = r"""<!doctype html>
       <div class="checks">
         <label><input id="tripo_texture" type="checkbox" checked /> Generate Texture</label>
         <label><input id="tripo_pbr" type="checkbox" checked /> Enable PBR</label>
-        <label><input id="tripo_quad" type="checkbox" /> Quad Mesh (≤25k faces)</label>
+        <label><input id="tripo_quad" type="checkbox" /> Quad Mesh (3.1 ≤150k; P2 ≤25k)</label>
         <label><input id="tripo_smart_low_poly" type="checkbox" /> Smart Low-Poly (3.1)</label>
         <label><input id="tripo_delight" type="checkbox" checked /> Delight (remove source shading)</label>
       </div>
@@ -942,6 +893,130 @@ HTML_PAGE = r"""<!doctype html>
   <div class="card" style="margin-top:18px;">
     <h2>Recent Jobs (saved across restarts — click Resume to re-poll or re-download without paying again)</h2>
     <div id="history" class="history"><div class="note">No jobs yet.</div></div>
+  </div>
+  </div><!-- /pane-generate -->
+
+  <div class="pane" id="pane-project">
+    <div class="card">
+      <h2>Character project</h2>
+      <p class="note">One folder holds source stills, turnaround views, 2.5D puppet inputs, and 3D outputs. Reference rigs are local paths only — never uploaded. Projects live in <code>~/.hy3d_projects/</code> (gitignored on your machine).</p>
+      <div class="row">
+        <div><label>New project name</label><input id="proj_name" type="text" value="character" /></div>
+        <div><label>Existing project folder</label><input id="proj_path" type="text" placeholder="/Users/…/.hy3d_projects/character" /></div>
+      </div>
+      <div class="inline">
+        <button class="btn" id="proj_new" type="button">Create project</button>
+        <button class="btn sec" id="proj_load" type="button">Load folder</button>
+      </div>
+      <div id="proj_status" class="status" style="display:none;"></div>
+      <div class="row" style="margin-top:12px;">
+        <div><label>Add image (absolute local path)</label><input id="proj_img" type="text" placeholder="/path/to/front.png" /></div>
+        <div>
+          <label>Slot</label>
+          <select id="proj_slot"><option>front</option><option>back</option><option>left</option><option>right</option></select>
+        </div>
+        <div>
+          <label>Kind</label>
+          <select id="proj_kind"><option value="sources">sources</option><option value="turnaround">turnaround</option></select>
+        </div>
+      </div>
+      <div class="inline">
+        <button class="btn sec" id="proj_addimg" type="button">Copy image into project</button>
+      </div>
+      <div class="row" style="margin-top:12px;">
+        <div><label>Known-good reference GLB/FBX (local path, never uploaded)</label><input id="proj_ref" type="text" /></div>
+        <div><label>2.5D pose pack folder (manifest.json)</label><input id="proj_puppet_src" type="text" /></div>
+        <div><label>Or single image → modest 2.5D layers (not Live2D)</label><input id="proj_puppet_img" type="text" /></div>
+      </div>
+      <div class="inline">
+        <button class="btn sec" id="proj_ref_btn" type="button">Set reference path</button>
+        <button class="btn sec" id="proj_puppet_btn" type="button">Ingest / build puppet</button>
+      </div>
+      <div id="proj_likeness" class="note" style="margin-top:12px;"></div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-pipeline">
+    <div class="card">
+      <h2>Paid TokenHub stages</h2>
+      <div class="warnnote">Every submit spends credits. Automatic paid retries are <strong>off</strong>. Resume polls an existing task id. Animation chains by <em>rig task id</em>; retopo/rig need the previous result URL (valid ~24h). Uploading a local GLB to an anonymous public host is opt-in only and is not done from this UI.</div>
+      <div class="row" style="margin-top:12px;">
+        <div>
+          <label>Generate model</label>
+          <select id="pipe_gen">
+            <option value="tripo-3d-3.1">tripo-3d-3.1</option>
+            <option value="hy-3d-3.6">hy-3d-3.6</option>
+            <option value="hy-3d-express">hy-3d-express</option>
+            <option value="hy-3d-3.1">hy-3d-3.1</option>
+            <option value="tripo-3d-p1">tripo-3d-p1</option>
+          </select>
+        </div>
+        <div>
+          <label>Retopo</label>
+          <select id="pipe_retopo">
+            <option value="tripo-3d-retopology">tripo-3d-retopology</option>
+            <option value="hy-3d-retopology">hy-3d-retopology</option>
+          </select>
+        </div>
+        <div>
+          <label>Rig</label>
+          <select id="pipe_rig">
+            <option value="tripo-3d-rigging">tripo-3d-rigging (spec mixamo)</option>
+            <option value="hy-3d-rigging">hy-3d-rigging</option>
+          </select>
+        </div>
+        <div><label>Hard credit cap (0 = unset)</label><input id="pipe_cap" type="number" min="0" value="0" /></div>
+      </div>
+      <div class="inline">
+        <button class="btn" id="pipe_est" type="button">Estimate credits</button>
+      </div>
+      <pre id="pipe_est_out" class="status" style="display:none;white-space:pre-wrap;"></pre>
+      <div class="note">Run stages from the CLI so a crash can resume without a second submit:<br/>
+        <code>python3 charpipe_cli.py pipeline run --project ~/.hy3d_projects/character --stage generate --model tripo-3d-3.1 --credit-cap 80</code>
+      </div>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-workbench">
+    <div class="card">
+      <h2>Tool workbench</h2>
+      <p class="note">The pipeline is a harness: a recipe lists tools from different makers. TokenHub, local Blender check/repair, and Angelo are adapters behind one interface. Third-party tools are installed separately — never vendored into this repo. Reference rigs never leave this machine. Remote/third-party sends need explicit opt-in.</p>
+      <div class="inline">
+        <button class="btn" id="wb_doctor" type="button">Doctor (what's on the bench)</button>
+        <button class="btn sec" id="wb_recipe" type="button">Load default recipe</button>
+      </div>
+      <pre id="wb_doctor_out" class="status" style="display:none;white-space:pre-wrap;max-height:280px;overflow:auto;"></pre>
+      <label style="margin-top:12px;display:block;">Recipe JSON (editable, persisted on the project)</label>
+      <textarea id="wb_recipe_json" style="width:100%;min-height:180px;font-family:ui-monospace,monospace;font-size:12px;background:#0f141c;color:#e7ecf3;border:1px solid var(--line);border-radius:8px;padding:8px;"></textarea>
+      <div class="row" style="margin-top:12px;">
+        <div><label>Project folder</label><input id="wb_project" type="text" placeholder="~/.hy3d_projects/character" /></div>
+        <div><label>Starting local GLB</label><input id="wb_glb" type="text" /></div>
+      </div>
+      <div class="inline">
+        <button class="btn sec" id="wb_save" type="button">Save recipe to project</button>
+        <button class="btn" id="wb_run" type="button">Run recipe (local tools; TokenHub skipped unless key+opt-in)</button>
+      </div>
+      <pre id="wb_run_out" class="status" style="display:none;white-space:pre-wrap;"></pre>
+      <p class="note">Angelo Lite: <code>python3 charpipe_cli.py tools install-angelo</code> downloads the official 4.0.1 binary to <code>~/.local/opt/angelo-lite</code> (outside git). Agent/chat features need <em>your</em> LLM key — this studio will not spend it. Full Desktop <code>angelo --file</code> is documented but untested on Linux CI.</p>
+    </div>
+  </div>
+
+  <div class="pane" id="pane-selfcheck">
+    <div class="card">
+      <h2>Local self-check &amp; repair (zero TokenHub cost)</h2>
+      <p class="note">With Blender 5.x, Workbench renders real base-color textures (JPEG/PNG/WebP), anatomical ROM, and embedded animation samples. Without Blender, topology and weights still run in stdlib Python and the report says rendering was skipped. Bounded repairs are kept only when the score improves and held-out views do not regress. A check that could not run is <code>not_run</code>, never PASS. Rigid models get <code>not_applicable</code> for deformation. Overall PASS with most checks unrun is <code>incomplete</code>.</p>
+      <div class="row">
+        <div><label>Local GLB/FBX path</label><input id="sc_model" type="text" placeholder="/path/to/model.glb" /></div>
+        <div><label>Output folder</label><input id="sc_out" type="text" placeholder="~/.hy3d_qa/run" /></div>
+        <div><label>Reference images: front PNG</label><input id="sc_ref_front" type="text" /></div>
+        <div><label>Known-good rig (local, optional)</label><input id="sc_ref_model" type="text" /></div>
+      </div>
+      <div class="inline">
+        <button class="btn" id="sc_go" type="button">Run self-check</button>
+      </div>
+      <div id="sc_status" class="status" style="display:none;"></div>
+      <img id="sc_sheet" class="sheetimg" style="display:none;margin-top:12px;" alt="diagnostic sheet" />
+    </div>
   </div>
 </div>
 
@@ -1129,8 +1204,20 @@ function collectSettings() {
 function updateModelPanels() {
   const m = (document.getElementById('model').value || '').toLowerCase();
   const isTripo = m.startsWith('tripo');
+  const isExpress = m === 'hy-3d-express';
   document.getElementById('hy3d_panel').style.display = isTripo ? 'none' : 'block';
   document.getElementById('tripo_panel').style.display = isTripo ? 'block' : 'none';
+  const fc = document.getElementById('face_count');
+  const fcl = document.getElementById('face_count_label');
+  const gtWrap = document.getElementById('generate_type');
+  if (isExpress) {
+    fcl.textContent = 'Face count is not a documented Express field (ignored)';
+    fc.disabled = true;
+  } else {
+    fc.disabled = false;
+    if (m === 'hy-3d-3.6') { fcl.textContent = 'Target Face Count [1000, 2000000]'; fc.min = 1000; fc.max = 2000000; }
+    else { fcl.textContent = 'Target Face Count [3000, 1500000]'; fc.min = 3000; fc.max = 1500000; }
+  }
 }
 
 function applySettings(s) {
@@ -1329,6 +1416,141 @@ document.getElementById('go').addEventListener('click', async () => {
     st.textContent = e.message;
   }
 });
+
+document.querySelectorAll('#tabs .tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#tabs .tab').forEach(b => b.classList.remove('on'));
+    document.querySelectorAll('.pane').forEach(p => p.classList.remove('on'));
+    btn.classList.add('on');
+    document.getElementById('pane-' + btn.dataset.tab).classList.add('on');
+  });
+});
+
+function projStatus(msg, cls) {
+  const el = document.getElementById('proj_status');
+  el.style.display = 'block'; el.className = 'status ' + (cls || ''); el.textContent = msg;
+}
+document.getElementById('proj_new').addEventListener('click', async () => {
+  const res = await fetch('/api/charpipe/project/new', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ name: document.getElementById('proj_name').value }) }).then(r => r.json());
+  document.getElementById('proj_path').value = res.path || '';
+  projStatus('Created ' + (res.path || JSON.stringify(res)), res.error ? 'err' : 'ok');
+});
+document.getElementById('proj_load').addEventListener('click', async () => {
+  const res = await fetch('/api/charpipe/project/get', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ project: document.getElementById('proj_path').value }) }).then(r => r.json());
+  projStatus(res.error || ('Loaded ' + res.name), res.error ? 'err' : 'ok');
+  document.getElementById('proj_likeness').textContent = JSON.stringify(res.likeness || {}, null, 2);
+});
+document.getElementById('proj_addimg').addEventListener('click', async () => {
+  const res = await fetch('/api/charpipe/project/add', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    project: document.getElementById('proj_path').value, kind: document.getElementById('proj_kind').value,
+    slot: document.getElementById('proj_slot').value, image: document.getElementById('proj_img').value
+  }) }).then(r => r.json());
+  projStatus(res.error || 'Image copied into project', res.error ? 'err' : 'ok');
+});
+document.getElementById('proj_ref_btn').addEventListener('click', async () => {
+  const res = await fetch('/api/charpipe/project/add', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    project: document.getElementById('proj_path').value, reference_model: document.getElementById('proj_ref').value
+  }) }).then(r => r.json());
+  projStatus(res.error || ('Reference path stored locally: ' + (res.reference_model || '')), res.error ? 'err' : 'ok');
+});
+document.getElementById('proj_puppet_btn').addEventListener('click', async () => {
+  const body = { project: document.getElementById('proj_path').value };
+  if (document.getElementById('proj_puppet_src').value) body.src = document.getElementById('proj_puppet_src').value;
+  if (document.getElementById('proj_puppet_img').value) body.image = document.getElementById('proj_puppet_img').value;
+  const res = await fetch('/api/charpipe/puppet', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) }).then(r => r.json());
+  projStatus(res.error || ('Puppet: ' + (res.source_kind || 'ok') + ' — not Live2D'), res.error ? 'err' : 'ok');
+});
+document.getElementById('pipe_est').addEventListener('click', async () => {
+  const res = await fetch('/api/charpipe/pipeline/estimate', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    generate_model: document.getElementById('pipe_gen').value,
+    retopo_model: document.getElementById('pipe_retopo').value,
+    rig_model: document.getElementById('pipe_rig').value,
+    credit_cap: Number(document.getElementById('pipe_cap').value || 0),
+  }) }).then(r => r.json());
+  const el = document.getElementById('pipe_est_out');
+  el.style.display = 'block';
+  el.textContent = JSON.stringify(res, null, 2);
+});
+let scPoll = null;
+document.getElementById('sc_go').addEventListener('click', async () => {
+  const st = document.getElementById('sc_status');
+  st.style.display = 'block'; st.className = 'status'; st.textContent = 'Starting local self-check (no TokenHub calls)…';
+  const res = await fetch('/api/charpipe/selfcheck', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    model: document.getElementById('sc_model').value,
+    out_dir: document.getElementById('sc_out').value,
+    ref_front: document.getElementById('sc_ref_front').value,
+    reference_model: document.getElementById('sc_ref_model').value,
+  }) }).then(r => r.json());
+  if (res.error) { st.className = 'status err'; st.textContent = res.error; return; }
+  if (scPoll) clearInterval(scPoll);
+  scPoll = setInterval(async () => {
+    const j = await fetch('/api/charpipe/run/' + res.run_id).then(r => r.json());
+    st.textContent = j.message || j.status;
+    if (j.status === 'done') {
+      clearInterval(scPoll); scPoll = null;
+      st.className = 'status ' + (j.report && j.report.status === 'PASS' ? 'ok' : 'err');
+      st.textContent = JSON.stringify({ status: j.report.status, score: j.report.score, artifacts: j.report.artifacts, honesty: j.report.honesty }, null, 2);
+      const sheet = j.report && j.report.artifacts && j.report.artifacts.sheet;
+      if (sheet) {
+        const img = document.getElementById('sc_sheet');
+        img.style.display = 'block';
+        img.src = '/api/charpipe/png?path=' + encodeURIComponent(sheet);
+      }
+    } else if (j.status === 'error') {
+      clearInterval(scPoll); scPoll = null;
+      st.className = 'status err';
+    }
+  }, 1500);
+});
+document.getElementById('wb_doctor').addEventListener('click', async () => {
+  const el = document.getElementById('wb_doctor_out');
+  el.style.display = 'block';
+  el.textContent = 'Checking tools…';
+  const res = await fetch('/api/charpipe/doctor').then(r => r.json());
+  el.textContent = JSON.stringify(res, null, 2);
+});
+document.getElementById('wb_recipe').addEventListener('click', async () => {
+  const proj = document.getElementById('wb_project').value || document.getElementById('proj_path').value;
+  const res = await fetch('/api/charpipe/recipe/show', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ project: proj }) }).then(r => r.json());
+  document.getElementById('wb_recipe_json').value = JSON.stringify(res.error ? res : { version: res.version, name: res.name, notes: res.notes, steps: res.steps }, null, 2);
+});
+document.getElementById('wb_save').addEventListener('click', async () => {
+  const el = document.getElementById('wb_run_out');
+  el.style.display = 'block';
+  let recipe;
+  try { recipe = JSON.parse(document.getElementById('wb_recipe_json').value); }
+  catch (e) { el.className = 'status err'; el.textContent = 'Recipe is not JSON: ' + e.message; return; }
+  const proj = document.getElementById('wb_project').value || document.getElementById('proj_path').value;
+  const res = await fetch('/api/charpipe/recipe/save', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ project: proj, recipe }) }).then(r => r.json());
+  el.className = 'status ' + (res.error ? 'err' : 'ok');
+  el.textContent = JSON.stringify(res, null, 2);
+});
+let wbPoll = null;
+document.getElementById('wb_run').addEventListener('click', async () => {
+  const el = document.getElementById('wb_run_out');
+  el.style.display = 'block'; el.className = 'status'; el.textContent = 'Starting recipe…';
+  let recipe = null;
+  const raw = document.getElementById('wb_recipe_json').value.trim();
+  if (raw) {
+    try { recipe = JSON.parse(raw); }
+    catch (e) { el.className = 'status err'; el.textContent = 'Recipe is not JSON: ' + e.message; return; }
+  }
+  const proj = document.getElementById('wb_project').value || document.getElementById('proj_path').value;
+  const res = await fetch('/api/charpipe/recipe/run', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+    project: proj, glb: document.getElementById('wb_glb').value, recipe
+  }) }).then(r => r.json());
+  if (res.error) { el.className = 'status err'; el.textContent = res.error; return; }
+  if (wbPoll) clearInterval(wbPoll);
+  wbPoll = setInterval(async () => {
+    const j = await fetch('/api/charpipe/run/' + res.run_id).then(r => r.json());
+    el.textContent = j.message || j.status;
+    if (j.status === 'done' || j.status === 'error') {
+      clearInterval(wbPoll); wbPoll = null;
+      el.className = 'status ' + (j.status === 'done' ? 'ok' : 'err');
+      el.textContent = JSON.stringify(j.run || j, null, 2);
+    }
+  }, 1500);
+});
 </script>
 </body>
 </html>
@@ -1339,15 +1561,34 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _gate(self, mutating=False):
+        if not host_allowed(self.headers.get("Host") or "", PORT):
+            self._send(421, json.dumps({"error": "Refusing non-localhost Host (DNS rebinding guard)."}))
+            return False
+        if mutating and not origin_allowed(self.headers.get("Origin") or "", self.headers.get("Referer") or "", PORT):
+            self._send(403, json.dumps({"error": "Cross-origin POST refused."}))
+            return False
+        return True
+
     def _send(self, code, data, ctype="application/json"):
         raw = data.encode("utf-8") if isinstance(data, str) else data
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'")
         self.end_headers()
         self.wfile.write(raw)
 
     def do_GET(self):
+        if not self._gate(False):
+            return
+        from charpipe.studio_routes import handle_get as charpipe_get
+        if charpipe_get(self, self.path):
+            return
         if self.path == "/" or self.path.startswith("/?"):
             return self._send(200, HTML_PAGE, "text/html; charset=utf-8")
         if self.path == "/api/config":
@@ -1368,9 +1609,19 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"error": "Not found"}))
 
     def do_POST(self):
+        if not self._gate(True):
+            return
         length = int(self.headers.get("Content-Length", "0"))
+        if length > 32 * 1024 * 1024:
+            return self._send(413, json.dumps({"error": "Request too large"}))
         body = self.rfile.read(length).decode("utf-8") if length else "{}"
-        data = json.loads(body or "{}")
+        try:
+            data = json.loads(body or "{}")
+        except json.JSONDecodeError:
+            return self._send(400, json.dumps({"error": "Invalid JSON"}))
+        from charpipe.studio_routes import handle_post as charpipe_post
+        if charpipe_post(self, self.path, data):
+            return
         if self.path == "/api/draft/slot":
             slot = (data.get("slot") or "").strip()
             if data.get("clear"):
